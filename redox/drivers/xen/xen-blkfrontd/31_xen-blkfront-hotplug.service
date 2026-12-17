@@ -1,0 +1,7 @@
+[unit]
+description = "Xen PV disks attached while running (qvm-block attach)"
+
+[service]
+cmd = "/usr/bin/xen-blkfrontd"
+args = ["--hotplug"]
+type = "oneshot_async"

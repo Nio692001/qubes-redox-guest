@@ -1,0 +1,9 @@
+[unit]
+description = "Qubes audio: Redox's sound output played by dom0"
+requires_weak = [
+    "00_base.target",
+]
+
+[service]
+cmd = "/usr/bin/qubes-audio"
+type = { scheme = "audiohw" }

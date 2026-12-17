@@ -1,0 +1,7 @@
+#!/usr/bin/bash
+# dom0 calls this in a template after install or update, as on Linux: every script in
+# /etc/qubes/post-install.d requests features, then one call tells dom0 to read them.
+for f in /etc/qubes/post-install.d/*.sh; do
+    [ -r "$f" ] && /usr/bin/bash "$f"
+done
+exec /usr/bin/qvm-features-request --commit

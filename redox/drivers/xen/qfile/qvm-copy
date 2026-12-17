@@ -1,0 +1,8 @@
+#!/usr/bin/sh
+# qvm-copy [--to <qube>] <file or directory>...
+# Copy files to another qube. Without --to, dom0 asks which qube (as qvm-copy
+# on Linux; the target qube gets them in its QubesIncoming/<this qube>/).
+target=@default
+if [ "$1" = "--to" ]; then target="$2"; shift 2; fi
+if [ $# -lt 1 ]; then echo "usage: qvm-copy [--to <qube>] <file or directory>..." >&2; exit 2; fi
+exec /usr/bin/qrexec-client-vm "$target" qubes.Filecopy /usr/bin/qfile-agent -- "$@"

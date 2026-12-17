@@ -1,0 +1,9 @@
+[package]
+name = "qubes-private"
+version = "0.1.0"
+edition = "2021"
+description = "The qube's private disk for a Redox qube: format on first boot, mount, /home on it (template support)"
+
+[dependencies]
+common = { path = "../../common" }
+log.workspace = true

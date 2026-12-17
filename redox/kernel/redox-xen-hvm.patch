@@ -1,0 +1,2617 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 1b74f69b9..a6b7b3f20 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -84,6 +84,7 @@ default = [
+   "serial_debug",
+   "self_modifying",
+   "x86_kvm_pv",
++  "x86_xen_hvm",
+   #"busy_panic",
+   #"drop_panic",
+   #"syscall_debug",
+@@ -103,6 +104,7 @@ qemu_debug = []
+ serial_debug = []
+ system76_ec_debug = []
+ x86_kvm_pv = []
++x86_xen_hvm = []
+ 
+ debugger = ["syscall_debug"]
+ syscall_debug = []
+diff --git a/src/arch/x86_shared/debug.rs b/src/arch/x86_shared/debug.rs
+index b9b3093de..3fd7756ca 100644
+--- a/src/arch/x86_shared/debug.rs
++++ b/src/arch/x86_shared/debug.rs
+@@ -48,6 +48,9 @@ impl<'a> Writer<'a> {
+ 
+         self.serial.write(buf);
+ 
++        #[cfg(feature = "x86_xen_hvm")]
++        super::device::xen::debug_e9(buf);
++
+         #[cfg(feature = "system76_ec_debug")]
+         {
+             if let Some(ref mut system76_ec) = *self.system76_ec {
+diff --git a/src/arch/x86_shared/device/mod.rs b/src/arch/x86_shared/device/mod.rs
+index eeb368e6e..80542db7f 100644
+--- a/src/arch/x86_shared/device/mod.rs
++++ b/src/arch/x86_shared/device/mod.rs
+@@ -15,6 +15,8 @@ pub mod pit;
+ pub mod serial;
+ #[cfg(feature = "system76_ec_debug")]
+ pub mod system76_ec;
++#[cfg(feature = "x86_xen_hvm")]
++pub mod xen;
+ 
+ #[cfg(feature = "x86_kvm_pv")]
+ pub mod tsc;
+@@ -35,6 +37,9 @@ pub unsafe fn init() {
+         // Run here for the side effect of printing if KVM was used to avoid interleaved logs.
+         #[cfg(feature = "x86_kvm_pv")]
+         tsc::get_kvm_support();
++
++        #[cfg(feature = "x86_xen_hvm")]
++        xen::init();
+     }
+ }
+ pub unsafe fn init_after_acpi() {
+diff --git a/src/arch/x86_shared/device/tsc.rs b/src/arch/x86_shared/device/tsc.rs
+index f721803f7..43007a7e8 100644
+--- a/src/arch/x86_shared/device/tsc.rs
++++ b/src/arch/x86_shared/device/tsc.rs
+@@ -197,8 +197,30 @@ pub unsafe fn init() -> bool {
+                 break tsc_hz / 1_000_000_000;
+             };*/
+             true
++        } else if let Some(time_info) = xen_time_info() {
++            // Xen: the shared info page already holds the same pvclock record, kept
++            // up to date by Xen; no MSR to write. (PVH has no HPET or PIT, so this
++            // is the only clock and makes the TSC-deadline timer usable.)
++            PercpuBlock::current()
++                .misc_arch_info
++                .tsc_info
++                .vcpu_page
++                .set(time_info as *const PvclockVcpuTimeInfo);
++            info!("TSC clock from Xen's vcpu_time_info at {:#x}", time_info);
++            true
+         } else {
+             false
+         }
+     }
+ }
++
++fn xen_time_info() -> Option<usize> {
++    #[cfg(feature = "x86_xen_hvm")]
++    {
++        super::xen::vcpu0_time_info()
++    }
++    #[cfg(not(feature = "x86_xen_hvm"))]
++    {
++        None
++    }
++}
+diff --git a/src/arch/x86_shared/device/xen.rs b/src/arch/x86_shared/device/xen.rs
+new file mode 100644
+index 000000000..8f52da861
+--- /dev/null
++++ b/src/arch/x86_shared/device/xen.rs
+@@ -0,0 +1,1122 @@
++//! Xen HVM guest support.
++//!
++//! Stage 1a: detect Xen through CPUID, register the hypercall page and make a
++//! first hypercall (xen_version).
++//! Stage 1b: find the PV console the toolstack set up (HVM params), and write
++//! to it: ring in a shared page plus an event-channel notify.
++//! Stage 1c: map the shared info page, have Xen deliver event-channel upcalls
++//! on an IDT vector (HVM_PARAM_CALLBACK_IRQ, type vector, vCPU 0 only), and
++//! use it for console input: what arrives is echoed back to the console.
++//!
++//! Hypercalls are issued with an inline VMCALL (Intel) or VMMCALL (AMD), which
++//! Xen accepts from ring 0 of an HVM guest. The hypercall page is still
++//! registered, as the Xen interface asks, but not executed from: the kernel's
++//! linear mapping of the frame is not guaranteed to be executable. Pointer
++//! arguments are guest virtual addresses, walked by Xen with the current page
++//! tables.
++
++#[cfg(target_arch = "x86_64")]
++use core::arch::x86_64::__cpuid;
++use core::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
++
++use rmm::Arch;
++use spin::{Mutex, Once};
++
++use crate::memory::{
++    allocate_frame, deallocate_frame, get_page_info, map_device_memory, Frame, KernelMapper,
++    PageFlags, PhysicalAddress, RefCount, RefKind, RmmA,
++};
++
++/// Grants whose other end still had the page mapped when they were closed: retried on later
++/// scheme calls; their frames stay pinned until then.
++static DEFERRED_GRANTS: Mutex<alloc::vec::Vec<u32>> = Mutex::new(alloc::vec::Vec::new());
++/// grants one domain may keep mapped after we ended them before it gets no new ones.
++const MAX_DEFERRED_PER_DOMAIN: usize = 1024;
++static DEFERRED_CAP_LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
++
++fn frame_of(frame: u64) -> Frame {
++    Frame::containing(PhysicalAddress::new(frame as usize * 4096))
++}
++
++/// Hold a frame while it is granted. Only allocator RAM that is in use and not CoW may be
++/// granted: a free frame, a kernel frame without a count or a CoW page is refused.
++fn pin(frame: u64) -> bool {
++    let Some(info) = get_page_info(frame_of(frame)) else {
++        return false;
++    };
++    if !matches!(info.refcount(), Some(RefCount::One | RefCount::Shared(_))) {
++        return false;
++    }
++    info.add_ref(RefKind::Shared).is_ok()
++}
++
++/// Let go of a frame pinned by `pin`; free it if that was the last reference (userspace has
++/// already unmapped its memory).
++fn unpin(frame: u64) {
++    if let Some(info) = get_page_info(frame_of(frame)) {
++        if info.remove_ref().is_none() {
++            unsafe { deallocate_frame(frame_of(frame)) };
++        }
++    }
++}
++
++// xen/include/public/xen.h
++const HYPERVISOR_MEMORY_OP: usize = 12;
++const HYPERVISOR_XEN_VERSION: usize = 17;
++const HYPERVISOR_GRANT_TABLE_OP: usize = 20;
++const HYPERVISOR_EVENT_CHANNEL_OP: usize = 32;
++const HYPERVISOR_HVM_OP: usize = 34;
++const HYPERVISOR_SCHED_OP: usize = 29;
++const SCHEDOP_SHUTDOWN: usize = 2;
++/// sched_shutdown reasons (xen/include/public/sched.h).
++pub const SHUTDOWN_POWEROFF: u32 = 0;
++pub const SHUTDOWN_REBOOT: u32 = 1;
++const DOMID_SELF: u16 = 0x7FF0;
++// xen/include/public/version.h
++const XENVER_VERSION: usize = 0;
++// xen/include/public/memory.h
++const XENMEM_ADD_TO_PHYSMAP: usize = 7;
++const XENMEM_DECREASE_RESERVATION: usize = 1;
++const XENMEM_CURRENT_RESERVATION: usize = 3;
++const XENMEM_MAXIMUM_RESERVATION: usize = 4;
++const XENMEM_POPULATE_PHYSMAP: usize = 6;
++const XENMAPSPACE_SHARED_INFO: u32 = 0;
++const XENMAPSPACE_GRANT_TABLE: u32 = 1;
++// xen/include/public/grant_table.h
++const GNTTABOP_MAP_GRANT_REF: usize = 0;
++const GNTTABOP_UNMAP_GRANT_REF: usize = 1;
++const GNTTABOP_QUERY_SIZE: usize = 6;
++const GNTMAP_HOST_MAP: u32 = 1 << 1;
++const GNTMAP_READONLY: u32 = 1 << 2;
++/// Guest-physical window where other domains' grants are mapped : above
++/// any RAM or MMIO this guest has, 1024 frames from 64 GiB.
++const GNTMAP_BASE: u64 = 0x10_0000_0000;
++const GNTMAP_SLOTS: usize = 1024;
++static GNTMAP_USED: Mutex<[u64; GNTMAP_SLOTS / 64]> = Mutex::new([0; GNTMAP_SLOTS / 64]);
++/// the grant window is in the kernel's linear map (write-back, as userspace maps
++/// the pages), so an unmap-notify byte can be cleared in a page another domain granted us.
++static GNTMAP_KERNEL_MAPPED: core::sync::atomic::AtomicBool =
++    core::sync::atomic::AtomicBool::new(false);
++const GTF_PERMIT_ACCESS: u16 = 1;
++const GTF_READONLY: u16 = 1 << 2;
++const GTF_READING: u16 = 1 << 3;
++const GTF_WRITING: u16 = 1 << 4;
++/// Refs below this are the toolstack's (console, xenstore).
++const GNTTAB_FIRST_FREE: u32 = 8;
++/// grant_entry_v1 is 8 bytes: 512 per 4 KiB frame.
++const GNTTAB_ENTRIES_PER_FRAME: u32 = 512;
++/// Grant-table frames mapped at boot (UTF-8 inputa), if Xen allows that many: 16 frames,
++/// 8192 entries, enough for a 1920x1200 screen shared with dom0 (about 2250 pages) and
++/// the vchans. They sit at consecutive guest frames, so entries are found by index.
++const GNTTAB_FRAMES: u32 = 16;
++// xen/include/public/hvm/hvm_op.h, hvm/params.h
++const HVMOP_SET_PARAM: usize = 0;
++const HVMOP_GET_PARAM: usize = 1;
++const HVM_PARAM_CALLBACK_IRQ: u32 = 0;
++const HVM_PARAM_CALLBACK_TYPE_VECTOR: u64 = 2;
++const HVM_PARAM_CONSOLE_PFN: u32 = 17;
++const HVM_PARAM_CONSOLE_EVTCHN: u32 = 18;
++// xen/include/public/event_channel.h
++const EVTCHNOP_BIND_INTERDOMAIN: usize = 0;
++const EVTCHNOP_CLOSE: usize = 3;
++const EVTCHNOP_SEND: usize = 4;
++const EVTCHNOP_ALLOC_UNBOUND: usize = 6;
++const EVTCHNOP_UNMASK: usize = 9;
++
++/// IDT vector Xen raises for event-channel upcalls (BSP only for now).
++pub const UPCALL_VECTOR: u8 = 0xF3;
++
++#[repr(C)]
++struct XenHvmParam {
++    domid: u16,
++    pad: u8,
++    index: u32,
++    value: u64,
++}
++
++#[repr(C)]
++struct GnttabQuerySize {
++    dom: u16,
++    nr_frames: u32,
++    max_nr_frames: u32,
++    status: i16,
++}
++
++#[repr(C)]
++struct XenAddToPhysmap {
++    domid: u16,
++    size: u16,
++    space: u32,
++    idx: u64,
++    gpfn: u64,
++}
++
++// xen/include/public/xen.h: struct shared_info / vcpu_info (x86_64)
++const SI_VCPU0_UPCALL_PENDING: usize = 0;
++const SI_VCPU0_PENDING_SEL: usize = 8;
++const SI_EVTCHN_PENDING: usize = 64 * 32;
++const SI_EVTCHN_MASK: usize = SI_EVTCHN_PENDING + 8 * 64;
++
++// xen/include/public/io/console.h: struct xencons_interface
++const CONS_IN: usize = 0;
++const CONS_IN_SIZE: usize = 1024;
++const CONS_OUT: usize = CONS_IN + CONS_IN_SIZE;
++const CONS_OUT_SIZE: usize = 2048;
++const CONS_IN_CONS: usize = CONS_OUT + CONS_OUT_SIZE;
++const CONS_IN_PROD: usize = CONS_IN_CONS + 4;
++const CONS_OUT_CONS: usize = CONS_IN_PROD + 4;
++const CONS_OUT_PROD: usize = CONS_OUT_CONS + 4;
++
++pub struct XenConsole {
++    ring: usize,
++    port: u32,
++}
++
++pub struct XenSupport {
++    /// CPUID leaf where the Xen signature was found (0x4000_0000 or 0x4000_0100 with Viridian).
++    pub base: u32,
++    pub major: u16,
++    pub minor: u16,
++    amd: bool,
++    /// Kernel virtual address of the shared info page, 0 if not mapped.
++    shared_info: AtomicUsize,
++    console: Mutex<Option<XenConsole>>,
++    console_port: AtomicUsize,
++    pub upcalls: AtomicUsize,
++    /// Grant table v1 (one frame for now): kernel address and which refs are in use.
++    gnttab: AtomicUsize,
++    grants_used: Mutex<[u64; (GNTTAB_FRAMES * GNTTAB_ENTRIES_PER_FRAME / 64) as usize]>,
++    /// Grant entries usable (frames mapped x 512).
++    gnttab_entries: AtomicUsize,
++}
++
++static XEN: Once<Option<XenSupport>> = Once::new();
++
++/// Xen, if this kernel runs as a Xen HVM guest and `init` found it.
++/// vCPU 0's `vcpu_time_info` in the shared info page (offset 32 of vcpu_info[0]).
++/// Its layout is the pvclock record KVM later copied, so the kernel's KVM TSC
++/// clock code reads it unchanged. None before the shared info page is mapped.
++pub fn vcpu0_time_info() -> Option<usize> {
++    let si = get()?.shared_info.load(Ordering::Acquire);
++    (si != 0).then_some(si + 32)
++}
++
++/// Xen's wall clock at domain start, in ns since the epoch: shared_info wc_sec,
++/// wc_nsec, wc_sec_hi (offsets 3076, 3080, 3084), read under wc_version (3072).
++/// Real time is this plus Xen system time, which is the kernel's monotonic clock
++/// when it uses Xen's vcpu_time_info.
++pub fn wallclock_ns() -> Option<u64> {
++    let si = get()?.shared_info.load(Ordering::Acquire);
++    if si == 0 {
++        return None;
++    }
++    let r = |off: usize| unsafe { ((si + off) as *const u32).read_volatile() };
++    loop {
++        let v = r(3072);
++        if v & 1 != 0 {
++            continue;
++        }
++        fence(Ordering::Acquire);
++        let (sec, nsec, hi) = (r(3076), r(3080), r(3084));
++        fence(Ordering::Acquire);
++        if r(3072) == v {
++            let secs = ((hi as u64) << 32) | sec as u64;
++            return Some(secs * 1_000_000_000 + nsec as u64);
++        }
++    }
++}
++
++/// Ask Xen to stop this domain (SCHEDOP_shutdown): power off or reboot. The
++/// toolstack then destroys or restarts it, as for a Linux guest. Returns only if
++/// this is not a Xen guest or Xen refused.
++pub fn shutdown(reason: u32) {
++    if let Some(x) = get() {
++        let r: u32 = reason;
++        let ret = unsafe {
++            x.hypercall2(
++                HYPERVISOR_SCHED_OP,
++                SCHEDOP_SHUTDOWN,
++                &r as *const u32 as usize,
++            )
++        };
++        error!("xen: SCHEDOP_shutdown({reason}) returned {ret}");
++    }
++}
++
++pub fn get() -> Option<&'static XenSupport> {
++    XEN.get().and_then(|x| x.as_ref())
++}
++
++/// Copy kernel log output to Xen's debug port 0xE9 (it shows in `xl dmesg` with
++/// guest_loglvl=all). Works from the first log line, before anything else is set
++/// up, and in PVH guests, which have no serial port. 0 = not checked, 1 = yes, 2 = no.
++static E9: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
++
++pub fn debug_e9(buf: &[u8]) {
++    let mut s = E9.load(Ordering::Relaxed);
++    if s == 0 {
++        s = if find_base().is_some() { 1 } else { 2 };
++        E9.store(s, Ordering::Relaxed);
++    }
++    if s == 1 {
++        for &b in buf {
++            unsafe {
++                core::arch::asm!("out 0xe9, al", in("al") b, options(nomem, nostack, preserves_flags))
++            };
++        }
++    }
++}
++
++fn find_base() -> Option<u32> {
++    let mut base = 0x4000_0000u32;
++    while base < 0x4001_0000 {
++        let r = __cpuid(base);
++        if [r.ebx, r.ecx, r.edx].map(u32::to_le_bytes) == [*b"XenV", *b"MMXe", *b"nVMM"]
++            && r.eax >= base + 2
++        {
++            return Some(base);
++        }
++        base += 0x100;
++    }
++    None
++}
++
++impl XenSupport {
++    /// A hypercall with up to two arguments. Returns Xen's result (negative = -errno).
++    pub unsafe fn hypercall2(&self, op: usize, a1: usize, a2: usize) -> isize {
++        let ret: isize;
++        unsafe {
++            if self.amd {
++                core::arch::asm!("vmmcall",
++                    inlateout("rax") op as isize => ret,
++                    inlateout("rdi") a1 => _, inlateout("rsi") a2 => _,
++                    out("rdx") _, out("r10") _, out("r8") _,
++                    options(nostack));
++            } else {
++                core::arch::asm!("vmcall",
++                    inlateout("rax") op as isize => ret,
++                    inlateout("rdi") a1 => _, inlateout("rsi") a2 => _,
++                    out("rdx") _, out("r10") _, out("r8") _,
++                    options(nostack));
++            }
++        }
++        ret
++    }
++
++    /// A hypercall with three arguments.
++    pub unsafe fn hypercall3(&self, op: usize, a1: usize, a2: usize, a3: usize) -> isize {
++        let ret: isize;
++        unsafe {
++            if self.amd {
++                core::arch::asm!("vmmcall",
++                    inlateout("rax") op as isize => ret,
++                    inlateout("rdi") a1 => _, inlateout("rsi") a2 => _, inlateout("rdx") a3 => _,
++                    out("r10") _, out("r8") _,
++                    options(nostack));
++            } else {
++                core::arch::asm!("vmcall",
++                    inlateout("rax") op as isize => ret,
++                    inlateout("rdi") a1 => _, inlateout("rsi") a2 => _, inlateout("rdx") a3 => _,
++                    out("r10") _, out("r8") _,
++                    options(nostack));
++            }
++        }
++        ret
++    }
++
++    /// Let domain `domid` access guest frame `frame` (read-only or read-write).
++    /// Returns the grant reference to hand to the other end.
++    pub fn grant(&self, domid: u16, frame: u64, readonly: bool) -> Option<u32> {
++        let table = self.gnttab.load(Ordering::Acquire);
++        if table == 0 || frame > u32::MAX as u64 {
++            return None;
++        }
++        // a peer that keeps our grants mapped holds their entries and frames
++        // (end_grant_or_defer keeps them). Past MAX_DEFERRED_PER_DOMAIN such grants, refuse it
++        // new ones, so one hostile domain can't use up the table for everyone. dom0 not counted.
++        if domid != 0 {
++            let kept = {
++                let d = DEFERRED_GRANTS.lock();
++                d.iter()
++                    .filter(|&&r| unsafe { ((table + r as usize * 8 + 2) as *const u16).read_volatile() } == domid)
++                    .count()
++            };
++            if kept >= MAX_DEFERRED_PER_DOMAIN {
++                if !DEFERRED_CAP_LOGGED.swap(true, Ordering::Relaxed) {
++                    warn!("xen: domain {domid} keeps {kept} of our grants mapped; new grants to it refused");
++                }
++                return None;
++            }
++        }
++        let mut used = self.grants_used.lock();
++        let entries = self.gnttab_entries.load(Ordering::Acquire) as u32;
++        let r = (GNTTAB_FIRST_FREE..entries)
++            .find(|r| used[(r / 64) as usize] & (1 << (r % 64)) == 0)?;
++        // Pinned for as long as the grant lasts: userspace may unmap (and so free) its memory
++        // while the other end still has it mapped, and the frame must not be reused then, as
++        // in Linux's frontends after XSA-396.
++        if !pin(frame) {
++            return None;
++        }
++        used[(r / 64) as usize] |= 1 << (r % 64);
++        unsafe {
++            let e = (table + r as usize * 8) as *mut u8;
++            (e.add(2) as *mut u16).write_volatile(domid);
++            (e.add(4) as *mut u32).write_volatile(frame as u32);
++            fence(Ordering::Release);
++            let flags = GTF_PERMIT_ACCESS | if readonly { GTF_READONLY } else { 0 };
++            (e as *mut u16).write_volatile(flags);
++        }
++        Some(r)
++    }
++
++    /// Take a grant back. Fails (returns false) while the other end still has it
++    /// mapped; the caller must not reuse the page then.
++    pub fn end_grant(&self, r: u32) -> bool {
++        let table = self.gnttab.load(Ordering::Acquire);
++        let entries = self.gnttab_entries.load(Ordering::Acquire) as u32;
++        if table == 0 || !(GNTTAB_FIRST_FREE..entries).contains(&r) {
++            return false;
++        }
++        let flags = unsafe { &*((table + r as usize * 8) as *const core::sync::atomic::AtomicU16) };
++        let mut cur = flags.load(Ordering::Acquire);
++        loop {
++            if cur & (GTF_READING | GTF_WRITING) != 0 {
++                return false;
++            }
++            match flags.compare_exchange(cur, 0, Ordering::AcqRel, Ordering::Acquire) {
++                Ok(_) => break,
++                Err(now) => cur = now,
++            }
++        }
++        // The frame is still in the entry; the other end can no longer map it.
++        let frame = unsafe { ((table + r as usize * 8 + 4) as *const u32).read_volatile() };
++        self.grants_used.lock()[(r / 64) as usize] &= !(1 << (r % 64));
++        unpin(frame as u64);
++        true
++    }
++
++    /// End a grant, or keep it (and its frame pinned) to be retried later when the other end
++    /// still has it mapped. Returns whether it ended now.
++    pub fn end_grant_or_defer(&self, r: u32) -> bool {
++        if self.end_grant(r) {
++            return true;
++        }
++        DEFERRED_GRANTS.lock().push(r);
++        false
++    }
++
++    /// Unmap-notify for a frame we granted: clear one byte of it, as Linux's
++    /// gntalloc UNMAP_NOTIFY_CLEAR_BYTE does when the owning process goes away, so the
++    /// other end sees the page's user gone even when it was killed. Only for a frame
++    /// still granted (and so pinned: hardening K1), so it can't have been reused.
++    pub fn grant_clear_byte(&self, phys: u64, off: usize) {
++        if off >= 4096 || phys % 4096 != 0 {
++            return;
++        }
++        unsafe {
++            let v = RmmA::phys_to_virt(PhysicalAddress::new(phys as usize)).data();
++            ((v + off) as *mut u8).write_volatile(0);
++        }
++        fence(Ordering::SeqCst);
++    }
++
++    /// Unmap-notify for a page another domain granted us: clear one byte of it while
++    /// it is still mapped, as Linux's gntdev UNMAP_NOTIFY_CLEAR_BYTE does.
++    pub fn mapped_clear_byte(&self, addr: u64, off: usize) {
++        let in_window = addr
++            .checked_sub(GNTMAP_BASE)
++            .is_some_and(|o| o % 4096 == 0 && (o / 4096) < GNTMAP_SLOTS as u64);
++        if off >= 4096 || !in_window || !GNTMAP_KERNEL_MAPPED.load(Ordering::Acquire) {
++            return;
++        }
++        unsafe {
++            let v = RmmA::phys_to_virt(PhysicalAddress::new(addr as usize)).data();
++            ((v + off) as *mut u8).write_volatile(0);
++        }
++        fence(Ordering::SeqCst);
++    }
++
++    /// Retry the grants kept by `end_grant_or_defer`; returns how many are still kept.
++    pub fn retry_deferred_grants(&self) -> usize {
++        let mut d = DEFERRED_GRANTS.lock();
++        d.retain(|&r| !self.end_grant(r));
++        d.len()
++    }
++
++    fn hvm_param(&self, set: bool, index: u32, value: u64) -> Option<u64> {
++        let mut p = XenHvmParam {
++            domid: DOMID_SELF,
++            pad: 0,
++            index,
++            value,
++        };
++        let op = if set {
++            HVMOP_SET_PARAM
++        } else {
++            HVMOP_GET_PARAM
++        };
++        let ret = unsafe { self.hypercall2(HYPERVISOR_HVM_OP, op, &mut p as *mut _ as usize) };
++        if ret < 0 {
++            warn!(
++                "xen: HVMOP_{}_param({}) failed: {}",
++                if set { "set" } else { "get" },
++                index,
++                ret
++            );
++            None
++        } else {
++            Some(p.value)
++        }
++    }
++
++    pub fn hvm_get_param(&self, index: u32) -> Option<u64> {
++        self.hvm_param(false, index, 0)
++    }
++
++    pub fn hvm_set_param(&self, index: u32, value: u64) -> bool {
++        self.hvm_param(true, index, value).is_some()
++    }
++
++    fn evtchn_op_port(&self, cmd: usize, port: u32) -> isize {
++        let mut p: u32 = port;
++        unsafe { self.hypercall2(HYPERVISOR_EVENT_CHANNEL_OP, cmd, &mut p as *mut _ as usize) }
++    }
++
++    pub fn evtchn_send(&self, port: u32) -> isize {
++        self.evtchn_op_port(EVTCHNOP_SEND, port)
++    }
++
++    /// A new event channel for domain `remote` to bind to. Returns the local port.
++    pub fn evtchn_alloc_unbound(&self, remote: u16) -> Option<u32> {
++        #[repr(C)]
++        struct AllocUnbound {
++            dom: u16,
++            remote_dom: u16,
++            port: u32,
++        }
++        let mut a = AllocUnbound {
++            dom: DOMID_SELF,
++            remote_dom: remote,
++            port: 0,
++        };
++        let ret = unsafe {
++            self.hypercall2(
++                HYPERVISOR_EVENT_CHANNEL_OP,
++                EVTCHNOP_ALLOC_UNBOUND,
++                &mut a as *mut _ as usize,
++            )
++        };
++        if ret < 0 {
++            warn!("xen: EVTCHNOP_alloc_unbound(d{}) failed: {}", remote, ret);
++            None
++        } else {
++            Some(a.port)
++        }
++    }
++
++    /// Bind to port `remote_port` that domain `remote` allocated for us. Returns the local port.
++    pub fn evtchn_bind_interdomain(&self, remote: u16, remote_port: u32) -> Option<u32> {
++        #[repr(C)]
++        struct BindInterdomain {
++            remote_dom: u16,
++            pad: u16,
++            remote_port: u32,
++            local_port: u32,
++        }
++        let mut b = BindInterdomain {
++            remote_dom: remote,
++            pad: 0,
++            remote_port,
++            local_port: 0,
++        };
++        let ret = unsafe {
++            self.hypercall2(
++                HYPERVISOR_EVENT_CHANNEL_OP,
++                EVTCHNOP_BIND_INTERDOMAIN,
++                &mut b as *mut _ as usize,
++            )
++        };
++        if ret < 0 {
++            warn!(
++                "xen: EVTCHNOP_bind_interdomain(d{}, port {}) failed: {}",
++                remote, remote_port, ret
++            );
++            None
++        } else {
++            Some(b.local_port)
++        }
++    }
++
++    pub fn evtchn_close(&self, port: u32) -> isize {
++        self.evtchn_op_port(EVTCHNOP_CLOSE, port)
++    }
++
++    /// Map grant `gref` of domain `domid` into the guest-physical grant window.
++    /// Returns (physical address, grant handle) for `unmap_grant`.
++    pub fn map_grant(&self, domid: u16, gref: u32, readonly: bool) -> Option<(u64, u32)> {
++        let slot = {
++            let mut used = GNTMAP_USED.lock();
++            let slot = (0..GNTMAP_SLOTS).find(|i| used[i / 64] & (1 << (i % 64)) == 0)?;
++            used[slot / 64] |= 1 << (slot % 64);
++            slot
++        };
++        let addr = GNTMAP_BASE + slot as u64 * 4096;
++        #[repr(C)]
++        struct MapGrantRef {
++            host_addr: u64,
++            flags: u32,
++            gref: u32,
++            dom: u16,
++            status: i16,
++            handle: u32,
++            dev_bus_addr: u64,
++        }
++        let mut m = MapGrantRef {
++            host_addr: addr,
++            flags: GNTMAP_HOST_MAP | if readonly { GNTMAP_READONLY } else { 0 },
++            gref,
++            dom: domid,
++            status: 0,
++            handle: 0,
++            dev_bus_addr: 0,
++        };
++        let ret = unsafe {
++            self.hypercall3(
++                HYPERVISOR_GRANT_TABLE_OP,
++                GNTTABOP_MAP_GRANT_REF,
++                &mut m as *mut _ as usize,
++                1,
++            )
++        };
++        if ret < 0 || m.status != 0 {
++            warn!(
++                "xen: GNTTABOP_map_grant_ref(d{}, ref {}) failed: {} / {}",
++                domid, gref, ret, m.status
++            );
++            GNTMAP_USED.lock()[slot / 64] &= !(1 << (slot % 64));
++            return None;
++        }
++        Some((addr, m.handle))
++    }
++
++    pub fn unmap_grant(&self, addr: u64, handle: u32) -> bool {
++        #[repr(C)]
++        struct UnmapGrantRef {
++            host_addr: u64,
++            dev_bus_addr: u64,
++            handle: u32,
++            status: i16,
++            pad: u16,
++        }
++        let mut u = UnmapGrantRef {
++            host_addr: addr,
++            dev_bus_addr: 0,
++            handle,
++            status: 0,
++            pad: 0,
++        };
++        let ret = unsafe {
++            self.hypercall3(
++                HYPERVISOR_GRANT_TABLE_OP,
++                GNTTABOP_UNMAP_GRANT_REF,
++                &mut u as *mut _ as usize,
++                1,
++            )
++        };
++        if ret < 0 || u.status != 0 {
++            warn!(
++                "xen: GNTTABOP_unmap_grant_ref({:#x}) failed: {} / {}",
++                addr, ret, u.status
++            );
++            return false;
++        }
++        if let Some(slot) = addr
++            .checked_sub(GNTMAP_BASE)
++            .map(|o| (o / 4096) as usize)
++            .filter(|s| *s < GNTMAP_SLOTS)
++        {
++            GNTMAP_USED.lock()[slot / 64] &= !(1 << (slot % 64));
++        }
++        true
++    }
++
++    pub fn evtchn_unmask(&self, port: u32) -> isize {
++        self.evtchn_op_port(EVTCHNOP_UNMASK, port)
++    }
++
++    fn console_write_locked(&self, c: &XenConsole, buf: &[u8]) {
++        unsafe {
++            let out = (c.ring + CONS_OUT) as *mut u8;
++            let cons_p = (c.ring + CONS_OUT_CONS) as *const u32;
++            let prod_p = (c.ring + CONS_OUT_PROD) as *mut u32;
++            let mut prod = prod_p.read_volatile();
++            for &b in buf {
++                let cons = cons_p.read_volatile();
++                if prod.wrapping_sub(cons) as usize >= CONS_OUT_SIZE {
++                    break;
++                }
++                out.add(prod as usize & (CONS_OUT_SIZE - 1))
++                    .write_volatile(b);
++                prod = prod.wrapping_add(1);
++            }
++            fence(Ordering::Release);
++            prod_p.write_volatile(prod);
++        }
++        self.evtchn_send(c.port);
++    }
++
++    /// Write to the Xen PV console. Drops what doesn't fit while the ring is full.
++    pub fn console_write(&self, buf: &[u8]) {
++        let guard = self.console.lock();
++        if let Some(ref c) = *guard {
++            self.console_write_locked(c, buf);
++        }
++    }
++
++    /// Console input arrived: take it from the ring and echo it back.
++    fn console_input(&self) {
++        // try_lock: an upcall can land while this CPU holds the lock in console_write.
++        let Some(guard) = self.console.try_lock() else {
++            return;
++        };
++        let Some(ref c) = *guard else { return };
++        let mut got = [0u8; 64];
++        let mut n = 0;
++        unsafe {
++            let inp = (c.ring + CONS_IN) as *const u8;
++            let cons_p = (c.ring + CONS_IN_CONS) as *mut u32;
++            let prod_p = (c.ring + CONS_IN_PROD) as *const u32;
++            let mut cons = cons_p.read_volatile();
++            let prod = prod_p.read_volatile();
++            fence(Ordering::Acquire);
++            while cons != prod {
++                let b = inp.add(cons as usize & (CONS_IN_SIZE - 1)).read_volatile();
++                if n < got.len() {
++                    got[n] = b;
++                    n += 1;
++                }
++                cons = cons.wrapping_add(1);
++            }
++            fence(Ordering::Release);
++            cons_p.write_volatile(cons);
++        }
++        if n > 0 {
++            self.console_write_locked(c, b"redox got: ");
++            self.console_write_locked(c, &got[..n]);
++            self.console_write_locked(c, b"\r\n");
++        } else {
++            self.evtchn_send(c.port);
++        }
++    }
++
++    /// Event-channel upcall: walk the 2-level pending bitmap and dispatch.
++    fn handle_upcall(&self) {
++        self.upcalls.fetch_add(1, Ordering::Relaxed);
++        let si = self.shared_info.load(Ordering::Relaxed);
++        if si == 0 {
++            return;
++        }
++        let console_port = self.console_port.load(Ordering::Relaxed);
++        unsafe {
++            ((si + SI_VCPU0_UPCALL_PENDING) as *mut u8).write_volatile(0);
++            let sel =
++                (&*((si + SI_VCPU0_PENDING_SEL) as *const AtomicU64)).swap(0, Ordering::AcqRel);
++            let mut words = sel;
++            while words != 0 {
++                let w = words.trailing_zeros() as usize;
++                words &= words - 1;
++                let pending = &*((si + SI_EVTCHN_PENDING + w * 8) as *const AtomicU64);
++                let mask = &*((si + SI_EVTCHN_MASK + w * 8) as *const AtomicU64);
++                let mut bits = pending.load(Ordering::Acquire) & !mask.load(Ordering::Acquire);
++                while bits != 0 {
++                    let b = bits.trailing_zeros() as usize;
++                    bits &= bits - 1;
++                    pending.fetch_and(!(1u64 << b), Ordering::AcqRel);
++                    let port = w * 64 + b;
++                    let mut token = crate::sync::CleanLockToken::new();
++                    let bound = crate::scheme::xen::port_fired(port, &mut token);
++                    if port == console_port && !bound {
++                        self.console_input();
++                    }
++                }
++            }
++        }
++    }
++}
++
++interrupt!(upcall, || {
++    if let Some(xen) = get() {
++        xen.handle_upcall();
++    }
++});
++
++/// Detect Xen and set up hypercalls, the PV console and upcalls. Does nothing when not under Xen.
++pub unsafe fn init() {
++    XEN.call_once(|| {
++        let base = find_base()?;
++        let v = __cpuid(base + 1);
++        let (major, minor) = ((v.eax >> 16) as u16, v.eax as u16);
++        let h = __cpuid(base + 2);
++        let (pages, msr) = (h.eax, h.ebx);
++        let vendor = __cpuid(0);
++        let amd = [vendor.ebx, vendor.edx, vendor.ecx].map(u32::to_le_bytes)
++            == [*b"Auth", *b"enti", *b"cAMD"];
++        info!(
++            "xen: Xen {}.{} found at CPUID {:#x}: {} hypercall page(s), MSR {:#x}, {}",
++            major,
++            minor,
++            base,
++            pages,
++            msr,
++            if amd { "VMMCALL" } else { "VMCALL" }
++        );
++        if pages > 0 {
++            match allocate_frame(true) {
++                Some(frame) => unsafe {
++                    x86::msr::wrmsr(msr, frame.base().data() as u64);
++                    info!(
++                        "xen: hypercall page registered at {:#x}",
++                        frame.base().data()
++                    );
++                },
++                None => {
++                    warn!("xen: no frame for the hypercall page");
++                }
++            }
++        }
++        let xen = XenSupport {
++            base,
++            major,
++            minor,
++            amd,
++            shared_info: AtomicUsize::new(0),
++            console: Mutex::new(None),
++            console_port: AtomicUsize::new(usize::MAX),
++            upcalls: AtomicUsize::new(0),
++            gnttab: AtomicUsize::new(0),
++            grants_used: Mutex::new([0; (GNTTAB_FRAMES * GNTTAB_ENTRIES_PER_FRAME / 64) as usize]),
++            gnttab_entries: AtomicUsize::new(0),
++        };
++        let ret = unsafe { xen.hypercall2(HYPERVISOR_XEN_VERSION, XENVER_VERSION, 0) };
++        if ret < 0 {
++            warn!("xen: hypercall xen_version failed: {}", ret);
++            return Some(xen);
++        }
++        info!(
++            "xen: hypercall xen_version returned {}.{}",
++            ret >> 16,
++            ret & 0xffff
++        );
++
++        // Shared info: Xen puts its page at a guest frame we give it.
++        if let Some(frame) = allocate_frame(true) {
++            let mut a = XenAddToPhysmap {
++                domid: DOMID_SELF,
++                size: 0,
++                space: XENMAPSPACE_SHARED_INFO,
++                idx: 0,
++                gpfn: (frame.base().data() / 4096) as u64,
++            };
++            let ret = unsafe {
++                xen.hypercall2(
++                    HYPERVISOR_MEMORY_OP,
++                    XENMEM_ADD_TO_PHYSMAP,
++                    &mut a as *mut _ as usize,
++                )
++            };
++            if ret < 0 {
++                warn!("xen: XENMEM_add_to_physmap(shared_info) failed: {}", ret);
++            } else {
++                let si = unsafe { RmmA::phys_to_virt(frame.base()) }.data();
++                xen.shared_info.store(si, Ordering::Release);
++                info!("xen: shared info at {:#x}", frame.base().data());
++            }
++        }
++
++        // Grant table v1: up to GNTTAB_FRAMES frames at consecutive guest frames we give
++        // Xen; Xen grows the table as frames past its current size are added.
++        let mut q = GnttabQuerySize {
++            dom: DOMID_SELF,
++            nr_frames: 0,
++            max_nr_frames: 0,
++            status: 0,
++        };
++        let ret = unsafe {
++            xen.hypercall3(
++                HYPERVISOR_GRANT_TABLE_OP,
++                GNTTABOP_QUERY_SIZE,
++                &mut q as *mut _ as usize,
++                1,
++            )
++        };
++        if ret < 0 || q.status != 0 {
++            warn!("xen: GNTTABOP_query_size failed: {} / {}", ret, q.status);
++        } else if let Some(frame) =
++            crate::memory::allocate_p2frame(GNTTAB_FRAMES.trailing_zeros(), true)
++        {
++            let want = GNTTAB_FRAMES.min(q.max_nr_frames.max(1));
++            let mut mapped = 0u32;
++            while mapped < want {
++                let mut a = XenAddToPhysmap {
++                    domid: DOMID_SELF,
++                    size: 0,
++                    space: XENMAPSPACE_GRANT_TABLE,
++                    idx: mapped as u64,
++                    gpfn: (frame.base().data() / 4096) as u64 + mapped as u64,
++                };
++                let ret = unsafe {
++                    xen.hypercall2(
++                        HYPERVISOR_MEMORY_OP,
++                        XENMEM_ADD_TO_PHYSMAP,
++                        &mut a as *mut _ as usize,
++                    )
++                };
++                if ret < 0 {
++                    warn!(
++                        "xen: XENMEM_add_to_physmap(grant table frame {}) failed: {}",
++                        mapped, ret
++                    );
++                    break;
++                }
++                mapped += 1;
++            }
++            if mapped > 0 {
++                let t = unsafe { RmmA::phys_to_virt(frame.base()) }.data();
++                xen.gnttab.store(t, Ordering::Release);
++                xen.gnttab_entries.store(
++                    (mapped * GNTTAB_ENTRIES_PER_FRAME) as usize,
++                    Ordering::Release,
++                );
++                info!(
++                    "xen: grant table v1, {} frame(s) at {:#x} (Xen allows {}), refs {}..{} free",
++                    mapped,
++                    frame.base().data(),
++                    q.max_nr_frames,
++                    GNTTAB_FIRST_FREE,
++                    mapped * GNTTAB_ENTRIES_PER_FRAME - 1
++                );
++            }
++        }
++
++        // map the grant window once, write-back like userspace's physmap of it, so
++        // close() can clear an unmap-notify byte in a mapped peer page. Pages with no grant
++        // mapped behind them are never touched.
++        unsafe {
++            let mut mapper = KernelMapper::lock_rw();
++            let mut ok = true;
++            for i in 0..GNTMAP_SLOTS {
++                match mapper.map_linearly(
++                    PhysicalAddress::new(GNTMAP_BASE as usize + i * 4096),
++                    PageFlags::new().write(true),
++                    0,
++                ) {
++                    Some((_, flush)) => flush.flush(),
++                    None => {
++                        ok = false;
++                        break;
++                    }
++                }
++            }
++            GNTMAP_KERNEL_MAPPED.store(ok, Ordering::Release);
++            if !ok {
++                warn!("xen: grant window not in the kernel map; no unmap-notify for mapped pages");
++            }
++        }
++
++        if let (Some(pfn), Some(port)) = (
++            xen.hvm_get_param(HVM_PARAM_CONSOLE_PFN),
++            xen.hvm_get_param(HVM_PARAM_CONSOLE_EVTCHN),
++        ) {
++            if pfn == 0 {
++                info!("xen: no PV console offered");
++            } else {
++                let phys = PhysicalAddress::new(pfn as usize * 4096);
++                let ring = unsafe { map_device_memory(phys, 4096) }.data();
++                info!("xen: PV console at pfn {:#x}, event channel {}", pfn, port);
++                *xen.console.lock() = Some(XenConsole {
++                    ring,
++                    port: port as u32,
++                });
++                xen.console_port.store(port as usize, Ordering::Release);
++                xen.console_write(b"hello from Redox, on the Xen PV console\r\n");
++            }
++        }
++
++        if xen.shared_info.load(Ordering::Acquire) != 0 {
++            let value = (HVM_PARAM_CALLBACK_TYPE_VECTOR << 56) | UPCALL_VECTOR as u64;
++            if xen.hvm_set_param(HVM_PARAM_CALLBACK_IRQ, value) {
++                info!("xen: upcalls on vector {:#x} (vCPU 0)", UPCALL_VECTOR);
++                let port = xen.console_port.load(Ordering::Acquire);
++                if port != usize::MAX {
++                    let ret = xen.evtchn_unmask(port as u32);
++                    info!("xen: console event channel {} unmasked ({})", port, ret);
++                }
++            }
++        }
++        Some(xen)
++    });
++    if let Some(x) = get() {
++        release_unbacked(x);
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Stage 12: the balloon (what Linux's drivers/xen/balloon.c does). Qubes's
++// memory manager (qmemman) sets a target for the domain's memory; to shrink,
++// the kernel takes free frames out of its allocator and hands them back to Xen
++// (XENMEM_decrease_reservation); to grow, it asks Xen to fill those same
++// guest frames again (XENMEM_populate_physmap) and frees them into the
++// allocator. Growth is limited to what was ballooned out, which with a qube
++// started below its maximum is everything up to the maximum (release_unbacked).
++
++/// struct xen_memory_reservation (xen/include/public/memory.h), x86_64 layout.
++#[repr(C)]
++struct XenMemoryReservation {
++    extent_start: u64,
++    nr_extents: u64,
++    extent_order: u32,
++    mem_flags: u32,
++    domid: u16,
++}
++
++/// Frames currently given back to Xen.
++static BALLOONED: Mutex<alloc::vec::Vec<crate::memory::Frame>> = Mutex::new(alloc::vec::Vec::new());
++
++/// Keep at least this many frames free for the system when shrinking (64 MiB).
++const BALLOON_MIN_FREE: usize = 16384;
++const BALLOON_BATCH: usize = 512;
++
++impl XenSupport {
++    fn reservation_op(&self, cmd: usize, gpfns: &mut [u64]) -> isize {
++        let mut r = XenMemoryReservation {
++            extent_start: gpfns.as_mut_ptr() as u64,
++            nr_extents: gpfns.len() as u64,
++            extent_order: 0,
++            mem_flags: 0,
++            domid: DOMID_SELF,
++        };
++        unsafe { self.hypercall2(HYPERVISOR_MEMORY_OP, cmd, &mut r as *mut _ as usize) }
++    }
++
++    /// Pages Xen currently gives this domain (its tot_pages), or its maximum.
++    pub fn reservation_pages(&self, maximum: bool) -> Option<u64> {
++        let d: u16 = DOMID_SELF;
++        let cmd = if maximum {
++            XENMEM_MAXIMUM_RESERVATION
++        } else {
++            XENMEM_CURRENT_RESERVATION
++        };
++        let r = unsafe { self.hypercall2(HYPERVISOR_MEMORY_OP, cmd, &d as *const u16 as usize) };
++        (r >= 0).then_some(r as u64)
++    }
++}
++
++/// Give up to `want` free frames back to Xen, keeping BALLOON_MIN_FREE free. Returns how many.
++fn give_back(
++    x: &XenSupport,
++    list: &mut alloc::vec::Vec<crate::memory::Frame>,
++    want: usize,
++) -> usize {
++    let free = crate::memory::free_frames();
++    let mut todo = want.min(free.saturating_sub(BALLOON_MIN_FREE));
++    let mut given = 0;
++    while todo > 0 {
++        let n = todo.min(BALLOON_BATCH);
++        let mut frames = alloc::vec::Vec::with_capacity(n);
++        for _ in 0..n {
++            match allocate_frame(false) {
++                Some(f) => frames.push(f),
++                None => break,
++            }
++        }
++        if frames.is_empty() {
++            break;
++        }
++        let got = frames.len();
++        let mut gpfns: alloc::vec::Vec<u64> = frames
++            .iter()
++            .map(|f| (f.base().data() / 4096) as u64)
++            .collect();
++        let done = (x
++            .reservation_op(XENMEM_DECREASE_RESERVATION, &mut gpfns)
++            .max(0) as usize)
++            .min(got);
++        // Frames Xen did not take go back to the allocator.
++        for f in frames.drain(done..) {
++            unsafe { crate::memory::deallocate_frame(f) };
++        }
++        list.extend(frames);
++        given += done;
++        if done < n {
++            break;
++        }
++        todo -= n;
++    }
++    given
++}
++
++/// Stage 12b: a domain started with less memory than its maximum (Qubes: initial memory
++/// below max memory) has RAM up to the maximum in its memory map, but only the initial
++/// amount is backed. Xen fills the rest from a small cache as it is touched
++/// (populate-on-demand) and stops the domain when the cache runs out. As Linux's balloon
++/// driver does at boot, give the unbacked part back at once; it comes back like any
++/// ballooned memory when the target rises.
++fn release_unbacked(x: &XenSupport) {
++    let ram = crate::startup::memory::boot_ram_pages() as u64;
++    let Some(tot) = x.reservation_pages(false) else {
++        return;
++    };
++    // Xen's count also has a few special pages outside RAM (console, xenstore); 256 covers them.
++    if ram <= tot + 256 {
++        return;
++    }
++    let mut list = BALLOONED.lock();
++    let given = give_back(x, &mut list, (ram - tot + 256) as usize);
++    info!(
++        "xen: balloon: memory map {} MiB, backed {} MiB (started below its maximum): gave back {} MiB",
++        ram / 256,
++        tot / 256,
++        given / 256
++    );
++}
++
++/// Frames now ballooned out.
++pub fn ballooned_frames() -> usize {
++    BALLOONED.lock().len()
++}
++
++/// Move the domain's memory toward `target` pages (Xen's count, as qmemman's
++/// memory/target / 4). Returns the domain's pages afterwards.
++pub fn balloon_to(target: u64) -> Option<u64> {
++    let x = get()?;
++    let mut list = BALLOONED.lock();
++    let cur = x.reservation_pages(false)?;
++    if cur > target {
++        // Shrink: allocate free frames and give them to Xen.
++        give_back(x, &mut list, (cur - target) as usize);
++    } else if cur < target {
++        // Grow back: refill ballooned frames and free them.
++        let mut todo = ((target - cur) as usize).min(list.len());
++        while todo > 0 {
++            let n = todo.min(BALLOON_BATCH);
++            let start = list.len() - n;
++            let mut gpfns: alloc::vec::Vec<u64> = list[start..]
++                .iter()
++                .map(|f| (f.base().data() / 4096) as u64)
++                .collect();
++            let done = x.reservation_op(XENMEM_POPULATE_PHYSMAP, &mut gpfns).max(0) as usize;
++            // populate_physmap fills extents in order: the first `done` are back.
++            let back: alloc::vec::Vec<crate::memory::Frame> =
++                list.drain(start..start + done.min(n)).collect();
++            for f in back {
++                unsafe { crate::memory::deallocate_frame(f) };
++            }
++            if done < n {
++                break;
++            }
++            todo -= n;
++        }
++    }
++    x.reservation_pages(false)
++}
+diff --git a/src/arch/x86_shared/idt.rs b/src/arch/x86_shared/idt.rs
+index d5f45e13c..846b6ef86 100644
+--- a/src/arch/x86_shared/idt.rs
++++ b/src/arch/x86_shared/idt.rs
+@@ -46,13 +46,13 @@ impl Idt {
+ 
+     #[inline]
+     pub(crate) fn set_reserved(&mut self, index: u8, reserved: bool) {
+-        let bit = 1 << (index % 32);
++        let mask = 1u32 << (index % 32);
+         let word = &mut self.reservations[usize::from(index / 32)];
+ 
+         if reserved {
+-            *word |= 1 << bit;
++            *word |= mask;
+         } else {
+-            *word &= !(1 << bit);
++            *word &= !mask;
+         }
+     }
+ }
+@@ -235,6 +235,14 @@ fn init_generic(cpu_id: LogicalCpuId, idt: &mut Idt) {
+     idt.set_reserved(IpiKind::Tlb as u8, true);
+     idt.set_reserved(IpiKind::Pit as u8, true);
+ 
++    // Xen HVM: event-channel upcalls arrive on this vector (BSP only, see device::xen).
++    #[cfg(feature = "x86_xen_hvm")]
++    if cpu_id == LogicalCpuId::BSP {
++        let v = crate::arch::device::xen::UPCALL_VECTOR;
++        idt.entries[v as usize].set_func(crate::arch::device::xen::upcall);
++        idt.set_reserved(v, true);
++    }
++
+     #[cfg(target_arch = "x86")]
+     {
+         let current_idt = &mut idt.entries;
+diff --git a/src/arch/x86_shared/stop.rs b/src/arch/x86_shared/stop.rs
+index 498345bbc..30cfb0922 100644
+--- a/src/arch/x86_shared/stop.rs
++++ b/src/arch/x86_shared/stop.rs
+@@ -10,6 +10,9 @@ pub unsafe fn kreset() -> ! {
+     unsafe {
+         info!("kreset");
+ 
++        // A Xen guest asks Xen; the toolstack restarts it.
++        crate::arch::device::xen::shutdown(crate::arch::device::xen::SHUTDOWN_REBOOT);
++
+         // 8042 reset
+         {
+             println!("Reset with 8042");
+@@ -96,6 +99,10 @@ pub unsafe fn kstop(token: &mut CleanLockToken) -> ! {
+     unsafe {
+         info!("Running kstop()");
+ 
++        // A Xen guest asks Xen to power it off. No ACPI step: PVH has no
++        // power-off ports, and Xen ends the domain right here.
++        crate::arch::device::xen::shutdown(crate::arch::device::xen::SHUTDOWN_POWEROFF);
++
+         userspace_acpi_shutdown(token);
+ 
+         // Magic shutdown code for bochs and qemu (older versions).
+diff --git a/src/context/context.rs b/src/context/context.rs
+index e18933755..89bb3b454 100644
+--- a/src/context/context.rs
++++ b/src/context/context.rs
+@@ -164,6 +164,9 @@ pub struct Context {
+     /// interrupts or syscalls occur. This flag is set for all contexts but kmain.
+     pub userspace: bool,
+     pub being_sigkilled: bool,
++    /// the proc-scheme status handle this context wrote to end itself; closed by the
++    /// syscall exit path before the context exits (see scheme::proc::close_own_exit_handle).
++    pub exit_status_handle: Option<usize>,
+     pub fmap_ret: Option<Frame>,
+     /// Priority
+     pub prio: usize,
+@@ -252,6 +255,7 @@ impl Context {
+             is_active: false,
+             queue_key: None,
+             being_sigkilled: false,
++            exit_status_handle: None,
+             owner_proc_id,
+ 
+             euid: 0,
+diff --git a/src/context/timeout.rs b/src/context/timeout.rs
+index 1387f42e7..7810fe2f7 100644
+--- a/src/context/timeout.rs
++++ b/src/context/timeout.rs
+@@ -48,6 +48,12 @@ pub fn register(
+     });
+ }
+ 
++/// Drop every pending timeout of one handle (its file was closed): a closed handle
++/// can't be woken, and its id may be handed out again.
++pub fn unregister(scheme_id: SchemeId, event_id: usize, token: &mut CleanLockToken) {
++    registry(token.token()).retain(|t| t.scheme_id != scheme_id || t.event_id != event_id);
++}
++
+ pub fn trigger(token: &mut CleanLockToken) {
+     let mono = time::monotonic(token);
+     let real = time::realtime(token);
+diff --git a/src/memory/mod.rs b/src/memory/mod.rs
+index f99eff083..deb4c6bc2 100644
+--- a/src/memory/mod.rs
++++ b/src/memory/mod.rs
+@@ -1422,27 +1422,69 @@ pub fn page_fault_handler(
+ 
+     if address_is_user && (caused_by_user || is_usercopy) {
+         let mut token = unsafe { CleanLockToken::new() };
++        let mut waits = 0u32;
+         loop {
+             match context::memory::try_correcting_page_tables(faulting_page, mode, &mut token) {
+                 Ok(()) => return Ok(()),
+                 Err(PfError::Oom) => {
+-                    let Some(ctx_lock) = find_newest_killable_context(&mut token) else {
+-                        todo!("No more context to kill");
++                    // A process chosen before is still ending: let it finish and free its
++                    // memory before choosing another (bounded, in case it can't run).
++                    if oom_kill_pending(&mut token) && waits < 2000 {
++                        waits += 1;
++                        context::switch(&mut token);
++                        continue;
++                    }
++                    waits = 0;
++                    let ctx_lock = match find_newest_killable_context(&mut token) {
++                        Some(ctx_lock) => ctx_lock,
++                        // Nothing outside root is left to stop: stop the process asking for
++                        // the memory instead of the whole system, unless that is init.
++                        None => {
++                            let current = Arc::clone(&*context::current());
++                            if current.read(token.token()).pid <= 1 {
++                                panic!("out of memory, and only init is left to stop");
++                            }
++                            current
++                        }
++                    };
++                    let (pid, name) = {
++                        let g = ctx_lock.read(token.token());
++                        (g.pid, g.name.clone())
+                     };
+-                    let mut ctx_guard = ctx_lock.write(token.token());
++                    // Kill the whole process, every thread of it: killing one thread of a
++                    // multi-threaded program (sort, for one) left the others holding its
++                    // address space, so no memory came back and the next program was killed.
++                    let victims = process_contexts(pid, &mut token);
+                     error!(
+-                        "OUT OF MEMORY! Killing PID {} {:?}",
+-                        ctx_guard.pid, ctx_guard.name
++                        "OUT OF MEMORY! Killing PID {} {:?} ({} thread(s))",
++                        pid,
++                        name,
++                        victims.len()
+                     );
+-                    if context::is_current(&ctx_lock) {
+-                        drop(ctx_guard);
++                    let mut current_too = false;
++                    for victim in victims {
++                        if context::is_current(&victim) {
++                            current_too = true;
++                            continue;
++                        }
++                        // As the proc scheme's force kill does: mark it and wake it; it ends
++                        // itself on its way back from the kernel, so whatever it holds there
++                        // (its address space, among others) is released. Ending it from here
++                        // instead left its kernel stack, and so its memory, never released.
++                        let cpu_id = {
++                            let mut g = victim.write(token.token());
++                            if g.status.is_dead() {
++                                continue;
++                            }
++                            g.status = context::Status::Runnable;
++                            g.being_sigkilled = true;
++                            g.cpu_id
++                        };
++                        context::wakeup_context(&victim, cpu_id, &mut token.downgrade());
++                    }
++                    if current_too {
+                         crate::syscall::exit_this_context(None, &mut token);
+                         unreachable!();
+-                    } else {
+-                        ctx_guard.being_sigkilled = true;
+-                        ctx_guard.status = context::Status::Runnable;
+-                        drop(ctx_guard);
+-                        crate::syscall::exit_context(None, &mut token, ctx_lock);
+                     }
+                 }
+                 Err(PfError::Segv | PfError::RecursionLimitExceeded) => break,
+@@ -1459,6 +1501,31 @@ pub fn page_fault_handler(
+     Err(Segv)
+ }
+ 
++/// Some context marked to be killed hasn't ended yet.
++fn oom_kill_pending(token: &mut CleanLockToken) -> bool {
++    let mut contexts_guard = context::contexts(token.downgrade());
++    let (contexts_guard, mut token_lock) = contexts_guard.token_split();
++    contexts_guard.iter().any(|ctx_lock| {
++        let g = ctx_lock.read(token_lock.token());
++        g.being_sigkilled && !g.status.is_dead()
++    })
++}
++
++/// Every live context (thread) of process `pid` not already being killed.
++fn process_contexts(pid: usize, token: &mut CleanLockToken) -> alloc::vec::Vec<Arc<ContextLock>> {
++    let mut found = alloc::vec::Vec::new();
++    let mut contexts_guard = context::contexts(token.downgrade());
++    let (contexts_guard, mut token_lock) = contexts_guard.token_split();
++    for ctx_lock in contexts_guard.iter() {
++        let ctx_guard = ctx_lock.read(token_lock.token());
++        if ctx_guard.pid == pid && !ctx_guard.being_sigkilled {
++            drop(ctx_guard);
++            found.push(ctx_lock.0.clone());
++        }
++    }
++    found
++}
++
+ fn find_newest_killable_context(token: &mut CleanLockToken) -> Option<Arc<ContextLock>> {
+     let mut newest_ctx = None;
+     let mut newest_pid = 0;
+diff --git a/src/scheme/irq.rs b/src/scheme/irq.rs
+index daedb3744..cac53b4c9 100644
+--- a/src/scheme/irq.rs
++++ b/src/scheme/irq.rs
+@@ -57,6 +57,7 @@ const INO_TOPLEVEL: u64 = 0x8002_0000_0000_0000;
+ const INO_AVAIL: u64 = 0x8000_0000_0000_0000;
+ const INO_BSP: u64 = 0x8001_0000_0000_0000;
+ const INO_PHANDLE: u64 = 0x8003_0000_0000_0000;
++const INO_BSP_APIC_ID: u64 = 0x8004_0000_0000_0000;
+ 
+ /// Add to the input queue
+ pub fn irq_trigger(irq: u8, token: &mut CleanLockToken) {
+@@ -88,6 +89,25 @@ enum Handle {
+     TopLevel,
+     Phandle(u8, Vec<u8>),
+     Bsp,
++    BspApicId,
++}
++
++#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
++fn bsp_apic_id_from_percpu(bsp: Option<&crate::percpu::PercpuBlock>) -> Option<u32> {
++    bsp.and_then(|block| block.misc_arch_info.apic_id_opt.get())
++        .map(|id| id.get())
++}
++
++fn bsp_apic_id() -> Result<u32> {
++    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
++    {
++        bsp_apic_id_from_percpu(crate::percpu::get_percpu_block(LogicalCpuId::BSP))
++            .ok_or_else(|| Error::new(ENODEV))
++    }
++    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
++    {
++        Ok(LogicalCpuId::BSP.get())
++    }
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -291,6 +311,7 @@ impl crate::scheme::KernelScheme for IrqScheme {
+             use core::fmt::Write;
+ 
+             writeln!(bytes, "bsp").unwrap();
++            writeln!(bytes, "bsp_apic_id").unwrap();
+ 
+             for cpu_id in CPUS.get().expect("IRQ scheme not initialized") {
+                 writeln!(bytes, "cpu-{:02x}", cpu_id).unwrap();
+@@ -306,6 +327,8 @@ impl crate::scheme::KernelScheme for IrqScheme {
+             (Handle::TopLevel, InternalFlags::POSITIONED)
+         } else if path_str == "bsp" {
+             (Handle::Bsp, InternalFlags::empty())
++        } else if path_str == "bsp_apic_id" {
++            (Handle::BspApicId, InternalFlags::empty())
+         } else if let Some(path_str) = path_str.strip_prefix("cpu-") {
+             let cpu_id = u8::from_str_radix(&path_str[..2], 16).or(Err(Error::new(ENOENT)))?;
+             let path_str = path_str[2..].trim_end_matches('/');
+@@ -391,22 +414,31 @@ impl crate::scheme::KernelScheme for IrqScheme {
+ 
+                 if opaque == 0 {
+                     buf.entry(DirEntry {
+-                        inode: 0,
++                        inode: INO_BSP,
+                         next_opaque_id: 1,
+                         kind: DirentKind::CharDev,
+                         name: "bsp",
+                     })?;
+                 }
+ 
++                if opaque <= 1 {
++                    buf.entry(DirEntry {
++                        inode: INO_BSP_APIC_ID,
++                        next_opaque_id: 2,
++                        kind: DirentKind::CharDev,
++                        name: "bsp_apic_id",
++                    })?;
++                }
++
+                 // list every logical CPU in the format of e.g. `cpu-1b`
+-                for cpu_id in cpus.iter().filter(|i| opaque <= usize::from(**i)) {
++                for cpu_id in cpus.iter().filter(|i| opaque <= usize::from(**i) + 2) {
+                     intermediate.clear();
+                     write!(&mut intermediate, "cpu-{:02x}", cpu_id).unwrap();
+                     buf.entry(DirEntry {
+                         kind: DirentKind::Directory,
+                         name: &intermediate,
+                         inode: 0,
+-                        next_opaque_id: u64::from(*cpu_id + 1),
++                        next_opaque_id: u64::from(*cpu_id) + 3,
+                     })?;
+                 }
+             }
+@@ -534,6 +566,15 @@ impl crate::scheme::KernelScheme for IrqScheme {
+                 st_nlink: 1,
+                 ..Default::default()
+             },
++            Handle::BspApicId => Stat {
++                st_mode: MODE_CHR | 0o400,
++                st_size: size_of::<usize>() as u64,
++                st_blocks: 1,
++                st_blksize: size_of::<usize>() as u32,
++                st_ino: INO_BSP_APIC_ID,
++                st_nlink: 1,
++                ..Default::default()
++            },
+             Handle::Avail(cpu_id) => Stat {
+                 st_mode: MODE_DIR | 0o700,
+                 st_size: 0,
+@@ -566,6 +607,7 @@ impl crate::scheme::KernelScheme for IrqScheme {
+         let scheme_path = match *HANDLES.read(token.token()).get(id)? {
+             Handle::Irq { irq, .. } => format!("irq:{}", irq),
+             Handle::Bsp => "irq:bsp".to_owned(),
++            Handle::BspApicId => "irq:bsp_apic_id".to_owned(),
+             Handle::Avail(cpu_id) => format!("irq:cpu-{:2x}", cpu_id.get()),
+             Handle::Phandle(phandle, _) => format!("irq:phandle-{}", phandle),
+             Handle::TopLevel => "irq:".to_owned(),
+@@ -584,16 +626,23 @@ impl crate::scheme::KernelScheme for IrqScheme {
+         _stored_flags: u32,
+         token: &mut CleanLockToken,
+     ) -> Result<usize> {
+-        let irq_opt = match *HANDLES.read(token.token()).get(file)? {
+-            Handle::Irq { irq, ref ack, .. } => Some((irq, ack.load(Ordering::SeqCst))),
+-            Handle::Bsp => None,
++        enum ReadTarget {
++            Irq(u8, usize),
++            BspLogical,
++            BspApic,
++        }
++
++        let target = match *HANDLES.read(token.token()).get(file)? {
++            Handle::Irq { irq, ref ack, .. } => ReadTarget::Irq(irq, ack.load(Ordering::SeqCst)),
++            Handle::Bsp => ReadTarget::BspLogical,
++            Handle::BspApicId => ReadTarget::BspApic,
+             Handle::Avail(_) | Handle::TopLevel | Handle::Phandle(_, _) | Handle::SchemeRoot => {
+                 return Err(Error::new(EISDIR))
+             }
+         };
+ 
+-        match irq_opt {
+-            Some((handle_irq, handle_ack)) => {
++        match target {
++            ReadTarget::Irq(handle_irq, handle_ack) => {
+                 if buffer.len() < size_of::<usize>() {
+                     return Err(Error::new(EINVAL));
+                 }
+@@ -605,14 +654,90 @@ impl crate::scheme::KernelScheme for IrqScheme {
+                     Ok(0)
+                 }
+             }
+-            None => {
+-                // Ensures that the length of the buffer is larger than the size of a usize
++            ReadTarget::BspLogical => {
+                 if buffer.len() < size_of::<usize>() {
+                     return Err(Error::new(EINVAL));
+                 }
+-                buffer.write_u32(LogicalCpuId::BSP.get())?;
++                buffer.write_usize(LogicalCpuId::BSP.get() as usize)?;
+                 Ok(size_of::<usize>())
+             }
++            ReadTarget::BspApic => {
++                if buffer.len() < size_of::<usize>() {
++                    return Err(Error::new(EINVAL));
++                }
++                let apic_id = bsp_apic_id()?;
++                buffer.write_usize(apic_id as usize)?;
++                Ok(size_of::<usize>())
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
++    #[test]
++    fn bsp_apic_id_differs_from_logical_bsp_id() {
++        use crate::arch::device::local_apic::ApicId;
++        use crate::percpu::PercpuBlock;
++
++        assert_eq!(bsp_apic_id_from_percpu(None), None);
++
++        let bsp = PercpuBlock::init(LogicalCpuId::BSP);
++        assert_eq!(bsp_apic_id_from_percpu(Some(&bsp)), None);
++
++        bsp.misc_arch_info.apic_id_opt.set(Some(ApicId::new(4)));
++        assert_eq!(LogicalCpuId::BSP.get(), 0);
++        assert_eq!(bsp_apic_id_from_percpu(Some(&bsp)), Some(4));
++    }
++
++    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
++    #[test]
++    fn ext_irq_reserve_and_release_does_not_corrupt_neighbors() {
++        let cpu = LogicalCpuId::BSP;
++        for (irq_num, irq_str) in [(18u8, "18"), (96u8, "96")] {
++            let vec = irq_to_vector(irq_num);
++            let neighbor_vec = irq_to_vector(irq_num + 1);
++
++            let orig_self = is_reserved(cpu, vec);
++            let orig_neighbor = is_reserved(cpu, neighbor_vec);
++            set_reserved(cpu, vec, false);
++
++            let (handle, _) =
++                IrqScheme::open_ext_irq(O_CREAT, cpu, irq_str).expect("reserve ext irq");
++            assert!(is_reserved(cpu, vec), "vec {vec} not reserved");
++            assert_eq!(is_reserved(cpu, neighbor_vec), orig_neighbor);
++
++            let dup = IrqScheme::open_ext_irq(O_CREAT, cpu, irq_str);
++            assert_eq!(dup.err(), Some(Error::new(EEXIST)));
++
++            if let Handle::Irq {
++                reservation: Some(res),
++                ..
++            } = handle
++            {
++                assert_eq!(res.cpu_id, cpu);
++                assert_eq!(res.index, vec);
++                set_reserved(res.cpu_id, res.index, false);
++            } else {
++                panic!("expected reservation for extended irq {irq_num}");
++            }
++
++            assert!(!is_reserved(cpu, vec), "vec {vec} still reserved");
++            assert_eq!(is_reserved(cpu, neighbor_vec), orig_neighbor);
++
++            // Re-allocating the released vector must succeed.
++            let (handle2, _) =
++                IrqScheme::open_ext_irq(O_CREAT, cpu, irq_str).expect("re-reserve ext irq");
++            if let Handle::Irq {
++                reservation: Some(res),
++                ..
++            } = handle2
++            {
++                set_reserved(res.cpu_id, res.index, orig_self);
++            }
+         }
+     }
+ }
+diff --git a/src/scheme/mod.rs b/src/scheme/mod.rs
+index 4c9cd84a8..a1795eeee 100644
+--- a/src/scheme/mod.rs
++++ b/src/scheme/mod.rs
+@@ -83,6 +83,10 @@ pub mod time;
+ /// A wrapper around userspace schemes, tightly dependent on `root`
+ pub mod user;
+ 
++/// `xen:` - event channels and HVM params for userspace Xen drivers (Xen HVM guests only).
++#[cfg(feature = "x86_xen_hvm")]
++pub mod xen;
++
+ /// Limit on number of schemes
+ pub const SCHEME_MAX_SCHEMES: usize = 65_536;
+ 
+@@ -197,6 +201,9 @@ fn init_schemes() -> RwLock<L1, HashMap<SchemeId, Handle>> {
+         if cfg!(dtb) {
+             insert_globals(&[Dtb]);
+         }
++
++        #[cfg(feature = "x86_xen_hvm")]
++        insert_globals(&[Xen]);
+     }
+     let next_id = SCHEME_LIST_NEXT_ID.fetch_add(1, Ordering::Relaxed);
+     handles.insert(SchemeId(next_id), Handle::Scheme(KernelSchemes::SchemeMgr));
+@@ -528,6 +535,8 @@ pub const ALL_KERNEL_SCHEMES: &[GlobalSchemes] = &[
+     GlobalSchemes::Acpi,
+     #[cfg(dtb)]
+     GlobalSchemes::Dtb,
++    #[cfg(feature = "x86_xen_hvm")]
++    GlobalSchemes::Xen,
+ ];
+ 
+ pub const MAX_GLOBAL_SCHEMES: usize = 16;
+@@ -557,6 +566,10 @@ impl SchemeExt for GlobalSchemes {
+             Self::Dtb => &DtbScheme,
+             #[cfg(not(dtb))]
+             Self::Dtb => &AcpiScheme, // technically unreachable
++            #[cfg(feature = "x86_xen_hvm")]
++            Self::Xen => &xen::XenScheme,
++            #[cfg(not(feature = "x86_xen_hvm"))]
++            Self::Xen => &AcpiScheme, // unreachable: never inserted
+         }
+     }
+     fn scheme_id(self) -> SchemeId {
+diff --git a/src/scheme/pipe.rs b/src/scheme/pipe.rs
+index d31671a10..4e1a8c2dd 100644
+--- a/src/scheme/pipe.rs
++++ b/src/scheme/pipe.rs
+@@ -129,26 +129,53 @@ impl KernelScheme for PipeScheme {
+     fn close(&self, id: usize, token: &mut CleanLockToken) -> Result<()> {
+         let (is_write_not_read, key) = from_raw_id(id);
+ 
++        // A scheme-root handle has no pipe behind it: drop its entry (before
++        // this, close() returned EBADF for it and the entry stayed in PIPES for good).
++        {
++            let mut pipes = PIPES.write(token.token());
++            if !is_write_not_read && matches!(pipes.get(&key), Some(Handle::SchemeRoot)) {
++                pipes.remove(&key);
++                return Ok(());
++            }
++        }
++
+         let pipe = Self::get_pipe(key, token)?;
+         let scheme_id = GlobalSchemes::Pipe.scheme_id();
+ 
+         let can_remove = if is_write_not_read {
+-            pipe.writer_is_alive.store(false, Ordering::SeqCst);
++            // store and wake under the queue lock. A reader checks writer_is_alive
++            // and joins read_condition with that lock held; without it here, the store and
++            // the notify could fall between its check and its wait, a lost wakeup (cut
++            // blocked for good on a pipe with no writer, about 1 in 1,300 forks).
++            {
++                let vec = pipe.queue.lock(token.token());
++                let (_vec, mut qtoken) = vec.into_split();
++                pipe.writer_is_alive.store(false, Ordering::SeqCst);
++                pipe.read_condition.notify_locked(qtoken.token());
++            }
+             event::trigger(scheme_id, key, EVENT_READ | EVENT_HUP, token);
+-            pipe.read_condition.notify(token);
+ 
+             !pipe.reader_is_alive.load(Ordering::SeqCst)
+         } else {
+-            pipe.reader_is_alive.store(false, Ordering::SeqCst);
++            // same as the write end, for a writer waiting on a full queue.
++            {
++                let vec = pipe.queue.lock(token.token());
++                let (_vec, mut qtoken) = vec.into_split();
++                pipe.reader_is_alive.store(false, Ordering::SeqCst);
++                pipe.write_condition.notify_locked(qtoken.token());
++            }
+             event::trigger(
+                 scheme_id,
+                 key | WRITE_NOT_READ_BIT,
+                 EVENT_WRITE | EVENT_ERR,
+                 token,
+             );
+-            pipe.write_condition.notify(token);
+ 
++            // A pipe opened through openat has no write end until someone dups
++            // "write" from it; if that never happened, no writer can ever close it,
++            // so the pipe goes with its read end.
+             !pipe.writer_is_alive.load(Ordering::SeqCst)
++                || !pipe.has_run_dup.load(Ordering::SeqCst)
+         };
+ 
+         if can_remove {
+@@ -332,12 +359,19 @@ impl KernelScheme for PipeScheme {
+         }
+         let pipe = Self::get_pipe(key, token)?;
+ 
++        // a blocking write returns only once all of user_buf is in the pipe, as POSIX
++        // and Linux do; before, it returned after one queue's worth (64 KiB) and programs
++        // that don't retry a short write (uutils dd) lost the rest. A non-blocking write
++        // still returns what fits. After a partial write, a signal or a closed reader
++        // returns the count written so far.
++        let mut user_buf = user_buf;
++        let mut total = 0;
+         loop {
+             let vec = pipe.queue.lock(token.token());
+             let (mut vec, mut token) = vec.into_split();
+ 
+             if !pipe.reader_is_alive.load(Ordering::Relaxed) {
+-                return Err(Error::new(EPIPE));
++                return if total > 0 { Ok(total) } else { Err(Error::new(EPIPE)) };
+             }
+ 
+             let bytes_left = MAX_QUEUE_SIZE.saturating_sub(vec.len());
+@@ -370,19 +404,37 @@ impl KernelScheme for PipeScheme {
+                     token.token(),
+                 );
+                 pipe.read_condition.notify_locked(token.token());
+-
+-                return Ok(bytes_written);
++                total += bytes_written;
++                let (_, rest) = user_buf
++                    .split_at(bytes_written)
++                    .expect("bytes_written <= user_buf.len()");
++                user_buf = rest;
++                // Done, non-blocking, or a fault in the caller's buffer cut the copy short.
++                if user_buf.is_empty()
++                    || fcntl_flags & O_NONBLOCK as u32 != 0
++                    || bytes_written < bytes_to_write
++                {
++                    return Ok(total);
++                }
++                // The queue is full: room is made only by a reader. Wait with the lock given up.
++                if !pipe
++                    .write_condition
++                    .wait(vec, "PipeWrite::write", &mut token)
++                {
++                    return Ok(total);
++                }
++                continue;
+             } else if user_buf.is_empty() {
+-                return Ok(0);
++                return Ok(total);
+             }
+ 
+             if fcntl_flags & O_NONBLOCK as u32 != 0 {
+-                return Err(Error::new(EAGAIN));
++                return if total > 0 { Ok(total) } else { Err(Error::new(EAGAIN)) };
+             } else if !pipe
+                 .write_condition
+                 .wait(vec, "PipeWrite::write", &mut token)
+             {
+-                return Err(Error::new(EINTR));
++                return if total > 0 { Ok(total) } else { Err(Error::new(EINTR)) };
+             }
+         }
+     }
+diff --git a/src/scheme/proc.rs b/src/scheme/proc.rs
+index 3ab35318d..76de0dc17 100644
+--- a/src/scheme/proc.rs
++++ b/src/scheme/proc.rs
+@@ -167,6 +167,45 @@ struct Handle {
+ }
+ pub struct ProcScheme;
+ 
++/// called from the syscall exit path when the current context is being killed. Closes
++/// the proc-scheme status handle the context wrote to end itself (recorded by ForceKill), so a
++/// long-lived multithreaded process doesn't keep one open handle (and one dead context with
++/// its kernel stack) per thread that ended. Runs after the syscall has unwound, so the handle's
++/// file description has no other holder and its close reaches the scheme.
++pub fn close_own_exit_handle(token: &mut CleanLockToken) {
++    let current_lock = context::current();
++    let (id, files) = {
++        let mut g = current_lock.write(token.token());
++        (g.exit_status_handle.take(), Arc::clone(&g.files))
++    };
++    drop(current_lock);
++    let Some(id) = id else { return };
++    use crate::scheme::SchemeExt;
++    let scheme_id = GlobalSchemes::Proc.scheme_id();
++    let index = {
++        let mut guard = files.read(token.token());
++        let (tbl, mut t) = guard.token_split();
++        let mut found = None;
++        for (i, fd) in tbl.enumerate_fds() {
++            let desc = fd.description.read(t.token());
++            if let Ok(s) = desc.scheme_ref.upgrade()
++                && s.scheme_id() == scheme_id
++                && desc.number == id
++            {
++                found = Some(i);
++                break;
++            }
++        }
++        found
++    };
++    let Some(index) = index else { return };
++    let fd = files.write(token.token()).remove_file(FileHandle::from(index));
++    drop(files);
++    if let Some(fd) = fd {
++        let _ = fd.close(token);
++    }
++}
++
+ static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+ static HANDLES: RwLock<L1, HashMap<usize, Handle>> =
+     RwLock::new(HashMap::with_hasher(DefaultHashBuilder::new()));
+@@ -1320,8 +1359,25 @@ impl ContextHandle {
+                                     handle_notify_files(res, token);
+                                 }
+                             }
++                            // don't exit inside this syscall: the write path up the
++                            // stack holds the status handle's file description (and with it
++                            // an Arc to this context), and a context that exits here never
++                            // drops them, so each ending thread kept its kernel stack and
++                            // its status handle forever. Mark the context killed and return;
++                            // the syscall exit path ends it once the stack has unwound, after
++                            // closing this status handle (close_own_exit_handle): left open in a
++                            // long-lived process's fd table it kept the dead thread's context.
++                            {
++                                let mut g = context.write(token.token());
++                                g.being_sigkilled = true;
++                                g.exit_status_handle = Some(id);
++                            }
+                             drop(context);
+-                            crate::syscall::exit_this_context(None, token);
++                            crate::percpu::PercpuBlock::current()
++                                .switch_internals
++                                .being_sigkilled
++                                .set(true);
++                            Ok(size_of::<usize>())
+                         } else {
+                             let cpu_id = {
+                                 let mut ctxt = context.write(token.token());
+diff --git a/src/scheme/time.rs b/src/scheme/time.rs
+index 2a76a6d84..e6cf75644 100644
+--- a/src/scheme/time.rs
++++ b/src/scheme/time.rs
+@@ -128,7 +128,9 @@ impl KernelScheme for TimeScheme {
+     }
+ 
+     fn close(&self, id: usize, token: &mut CleanLockToken) -> Result<()> {
+-        HANDLES.write(token.token()).remove(id).and(Ok(()))
++        HANDLES.write(token.token()).remove(id)?;
++        timeout::unregister(GlobalSchemes::Time.scheme_id(), id, token);
++        Ok(())
+     }
+     fn kread(
+         &self,
+@@ -186,6 +188,12 @@ impl KernelScheme for TimeScheme {
+ 
+             match (handle.clock, handle.kind.clone()) {
+                 (_, TimeSchemeKind::Default | TimeSchemeKind::Timer) => {
++                    // A write sets this handle's one deadline, replacing any still pending
++                    // (as timerfd_settime does). Before, every write added an entry: a waiter
++                    // that re-arms after each wake-up kept all its old deadlines, each firing
++                    // woke it again and it re-armed, so the entries never died out and the
++                    // wake-ups grew with every early wake.
++                    timeout::unregister(GlobalSchemes::Time.scheme_id(), id, token);
+                     timeout::register(
+                         GlobalSchemes::Time.scheme_id(),
+                         id,
+diff --git a/src/scheme/user.rs b/src/scheme/user.rs
+index bfa38be57..9398b280c 100644
+--- a/src/scheme/user.rs
++++ b/src/scheme/user.rs
+@@ -458,10 +458,10 @@ impl UserInner {
+                 src: None,
+                 dst: None,
+             },
+-            span: {
+-                let (first_page, page_count, _offset) = page_range_containing(base, len);
+-                PageSpan::new(first_page, page_count)
+-            },
++            // always exactly the one page mapped above. Computing it from `len` gave an
++            // empty span for an empty path (openat(fd, "")), so release unmapped nothing and the
++            // page stayed in the scheme's address space, one per such call.
++            span: PageSpan::new(dst_page, 1),
+             addrsp: Some(dst_addr_space),
+         })
+     }
+diff --git a/src/scheme/xen.rs b/src/scheme/xen.rs
+new file mode 100644
+index 000000000..9d19b390d
+--- /dev/null
++++ b/src/scheme/xen.rs
+@@ -0,0 +1,451 @@
++//! `/scheme/kernel.xen`: what userspace Xen drivers need from ring 0 .
++//!
++//! - `version`                 text, e.g. "4.20\n"
++//! - `param/<name>`            text, a decimal number; read-only allow-list:
++//!                             xenstore-pfn, xenstore-evtchn, console-pfn, console-evtchn
++//! - `evtchn/<port>`           bind an existing event channel. Opening unmasks it.
++//!   wallclock               Xen's wall clock at domain start, ns since the epoch (rtcd)
++//!                             read: 8 bytes, the number of times it has fired (never blocks;
++//!                                   the event scheme wakes the reader, like `irq`)
++//!                             write: any 8 bytes, notify the other end (EVTCHNOP_send)
++//! - `evtchn/alloc/<domid>`   a new event channel for domain <domid> to bind to, bound
++//!                             like `evtchn/<port>`; fpath gives `kernel.xen:evtchn/<port>`
++//! - `gnttab/<domid>/<phys>/<ro|rw>`  grant domain <domid> access to the 4 KiB guest
++//!                             frame at physical address <phys> (hex, 0x...). Read: the
++//!                             grant reference as text. The frame is pinned while granted
++//!                             (allocator RAM in use only). Closing ends the grant; if the
++//!                             other end still has it mapped, it is kept, with its frame
++//!                             pinned, and retried on later calls.
++//!                             write: `notify <offset> <port>` (text): when the handle is
++//!                             closed (also when its process dies), clear the byte at
++//!                             <offset> of the page and send an event on <port>, as Linux's
++//!                             gntalloc UNMAP_NOTIFY. Port 0: no event.
++//! - `gntmap/<domid>/<gref>/<ro|rw>`: a page `domid` granted us, mapped in the grant window;
++//!                             write: `notify <offset> <port>` as above (gntdev UNMAP_NOTIFY).
++//!
++//! Root only. While a handle is bound to a port, the kernel's own handling of
++//! that port (the stage 1 console echo) stands back.
++
++use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
++
++use syscall::data::GlobalSchemes;
++
++use crate::{
++    arch::device::xen,
++    event,
++    scheme::*,
++    sync::{CleanLockToken, RwLock, L1},
++    syscall::{
++        flag::{EventFlags, EVENT_READ},
++        usercopy::{UserSliceRo, UserSliceWo},
++    },
++};
++
++use super::StrOrBytes;
++
++const MAX_PORTS: usize = 1024;
++const NO_NOTIFY: u16 = u16::MAX;
++
++static FIRED: [AtomicU64; MAX_PORTS] = [const { AtomicU64::new(0) }; MAX_PORTS];
++static BOUND: [AtomicU32; MAX_PORTS] = [const { AtomicU32::new(0) }; MAX_PORTS];
++/// Ports this kernel allocated (evtchn/alloc, evtchn/bind), closed in Xen when their last
++/// handle goes. Before, no port was ever closed: every qrexec call's data vchan took
++/// a new one, and after ~1000 calls (1024 ports) every new call failed with ENOSPC.
++/// Ports opened by number (evtchn/<port>, e.g. xenstore's from the start info) are never closed.
++static OWNED: [AtomicBool; MAX_PORTS] = [const { AtomicBool::new(false) }; MAX_PORTS];
++
++#[derive(Clone, Copy)]
++enum Handle {
++    SchemeRoot,
++    Text(&'static str, u64),
++    Evtchn(u32),
++    /// A grant of ours: reference, frame address, unmap-notify byte (NO_NOTIFY = none), port.
++    Grant {
++        r: u32,
++        phys: u64,
++        off: u16,
++        port: u32,
++    },
++    /// A page another domain granted us, mapped at a guest-physical address.
++    Mapped {
++        addr: u64,
++        handle: u32,
++        off: u16,
++        port: u32,
++    },
++    /// Stage 12: read the memory state, write a target in pages.
++    Balloon,
++}
++
++static HANDLES: RwLock<L1, HandleMap<Handle>> = RwLock::new(HandleMap::new());
++
++/// Called from the upcall for every port that fired. Returns true when a
++/// userspace handle is bound to it (the kernel then leaves the port alone).
++pub fn port_fired(port: usize, token: &mut CleanLockToken) -> bool {
++    if port >= MAX_PORTS {
++        return false;
++    }
++    FIRED[port].fetch_add(1, Ordering::AcqRel);
++    if BOUND[port].load(Ordering::Acquire) == 0 {
++        return false;
++    }
++    let ids: Vec<usize> = HANDLES
++        .read(token.token())
++        .iter()
++        .filter(|(_, h)| matches!(h, Handle::Evtchn(p) if *p as usize == port))
++        .map(|(id, _)| *id)
++        .collect();
++    for id in ids {
++        event::trigger(GlobalSchemes::Xen.scheme_id(), id, EVENT_READ, token);
++    }
++    true
++}
++
++/// `notify <offset> <port>`: an offset inside the 4 KiB page, a port below MAX_PORTS (0: none).
++fn parse_notify(b: &[u8]) -> Option<(u16, u32)> {
++    let t = core::str::from_utf8(b).ok()?.trim();
++    let mut it = t.strip_prefix("notify ")?.split(' ');
++    let off: u16 = it.next()?.parse().ok()?;
++    let port: u32 = it.next()?.parse().ok()?;
++    if it.next().is_some() || off >= 4096 || port as usize >= MAX_PORTS {
++        return None;
++    }
++    Some((off, port))
++}
++
++fn param(name: &str) -> Option<u32> {
++    Some(match name {
++        "xenstore-pfn" => 1,
++        "xenstore-evtchn" => 2,
++        "console-pfn" => 17,
++        "console-evtchn" => 18,
++        _ => return None,
++    })
++}
++
++pub struct XenScheme;
++
++impl KernelScheme for XenScheme {
++    fn scheme_root(&self, token: &mut CleanLockToken) -> Result<usize> {
++        Ok(HANDLES.write(token.token()).insert(Handle::SchemeRoot))
++    }
++
++    fn kopenat(
++        &self,
++        id: usize,
++        user_buf: StrOrBytes,
++        _flags: usize,
++        _fcntl_flags: u32,
++        ctx: CallerCtx,
++        token: &mut CleanLockToken,
++    ) -> Result<OpenResult> {
++        if !matches!(HANDLES.read(token.token()).get(id)?, Handle::SchemeRoot) {
++            return Err(Error::new(EACCES));
++        }
++        if ctx.uid != 0 {
++            return Err(Error::new(EPERM));
++        }
++        let x = xen::get().ok_or(Error::new(ENODEV))?;
++        x.retry_deferred_grants();
++        let path = user_buf
++            .as_str()
++            .or(Err(Error::new(EINVAL)))?
++            .trim_matches('/');
++
++        let handle = if path == "balloon" {
++            Handle::Balloon
++        } else if path == "version" {
++            Handle::Text("version", ((x.major as u64) << 16) | x.minor as u64)
++        } else if path == "wallclock" {
++            Handle::Text("wallclock", xen::wallclock_ns().ok_or(Error::new(EIO))?)
++        } else if let Some(name) = path.strip_prefix("param/") {
++            let index = param(name).ok_or(Error::new(ENOENT))?;
++            let value = x.hvm_get_param(index).ok_or(Error::new(EIO))?;
++            Handle::Text("param", value)
++        } else if let Some(remote) = path.strip_prefix("evtchn/alloc/") {
++            let remote: u16 = remote.parse().or(Err(Error::new(EINVAL)))?;
++            let port = x.evtchn_alloc_unbound(remote).ok_or(Error::new(EIO))?;
++            if port == 0 || port as usize >= MAX_PORTS {
++                return Err(Error::new(ENOSPC));
++            }
++            BOUND[port as usize].fetch_add(1, Ordering::AcqRel);
++            OWNED[port as usize].store(true, Ordering::Release);
++            x.evtchn_unmask(port);
++            Handle::Evtchn(port)
++        } else if let Some(rest) = path.strip_prefix("evtchn/bind/") {
++            let mut it = rest.split('/');
++            let remote: u16 = it
++                .next()
++                .and_then(|d| d.parse().ok())
++                .ok_or(Error::new(EINVAL))?;
++            let rport: u32 = it
++                .next()
++                .and_then(|p| p.parse().ok())
++                .ok_or(Error::new(EINVAL))?;
++            let port = x
++                .evtchn_bind_interdomain(remote, rport)
++                .ok_or(Error::new(EIO))?;
++            if port == 0 || port as usize >= MAX_PORTS {
++                return Err(Error::new(ENOSPC));
++            }
++            BOUND[port as usize].fetch_add(1, Ordering::AcqRel);
++            OWNED[port as usize].store(true, Ordering::Release);
++            x.evtchn_unmask(port);
++            Handle::Evtchn(port)
++        } else if let Some(rest) = path.strip_prefix("gntmap/") {
++            let mut it = rest.split('/');
++            let domid: u16 = it
++                .next()
++                .and_then(|d| d.parse().ok())
++                .ok_or(Error::new(EINVAL))?;
++            let gref: u32 = it
++                .next()
++                .and_then(|r| r.parse().ok())
++                .ok_or(Error::new(EINVAL))?;
++            let readonly = match it.next() {
++                Some("ro") => true,
++                Some("rw") => false,
++                _ => return Err(Error::new(EINVAL)),
++            };
++            let (addr, handle) = x.map_grant(domid, gref, readonly).ok_or(Error::new(EIO))?;
++            Handle::Mapped {
++                addr,
++                handle,
++                off: NO_NOTIFY,
++                port: 0,
++            }
++        } else if let Some(port) = path.strip_prefix("evtchn/") {
++            let port: u32 = port.parse().or(Err(Error::new(ENOENT)))?;
++            if port == 0 || port as usize >= MAX_PORTS {
++                return Err(Error::new(ENOENT));
++            }
++            BOUND[port as usize].fetch_add(1, Ordering::AcqRel);
++            x.evtchn_unmask(port);
++            Handle::Evtchn(port)
++        } else if let Some(rest) = path.strip_prefix("gnttab/") {
++            let mut it = rest.split('/');
++            let domid: u16 = it
++                .next()
++                .and_then(|d| d.parse().ok())
++                .ok_or(Error::new(EINVAL))?;
++            let phys = it
++                .next()
++                .and_then(|p| u64::from_str_radix(p.trim_start_matches("0x"), 16).ok())
++                .ok_or(Error::new(EINVAL))?;
++            let readonly = match it.next() {
++                Some("ro") => true,
++                Some("rw") => false,
++                _ => return Err(Error::new(EINVAL)),
++            };
++            if phys % 4096 != 0 {
++                return Err(Error::new(EINVAL));
++            }
++            let r = x
++                .grant(domid, phys / 4096, readonly)
++                .ok_or(Error::new(ENOSPC))?;
++            Handle::Grant {
++                r,
++                phys,
++                off: NO_NOTIFY,
++                port: 0,
++            }
++        } else {
++            return Err(Error::new(ENOENT));
++        };
++        // Text handles are read like small files (positioned); event channels are not.
++        let flags = match handle {
++            Handle::Text(..) | Handle::Grant { .. } | Handle::Mapped { .. } | Handle::Balloon => {
++                InternalFlags::POSITIONED
++            }
++            _ => InternalFlags::empty(),
++        };
++        let id = HANDLES.write(token.token()).insert(handle);
++        Ok(OpenResult::SchemeLocal(id, flags))
++    }
++
++    fn kreadoff(
++        &self,
++        id: usize,
++        buf: UserSliceWo,
++        offset: u64,
++        _flags: u32,
++        _stored_flags: u32,
++        token: &mut CleanLockToken,
++    ) -> Result<usize> {
++        let handle = *HANDLES.read(token.token()).get(id)?;
++        let text = match handle {
++            Handle::Text("version", v) => format!("{}.{}\n", v >> 16, v & 0xffff),
++            Handle::Text(_, v) => format!("{}\n", v),
++            Handle::Grant { r, .. } => format!("{}\n", r),
++            Handle::Mapped { addr, .. } => format!("{:#x}\n", addr),
++            Handle::Balloon => {
++                let x = xen::get().ok_or(Error::new(ENODEV))?;
++                format!(
++                    "current {} max {} ballooned {} free {} total {}\n",
++                    x.reservation_pages(false).unwrap_or(0),
++                    x.reservation_pages(true).unwrap_or(0),
++                    xen::ballooned_frames(),
++                    crate::memory::free_frames(),
++                    crate::memory::total_frames()
++                )
++            }
++            Handle::Evtchn(port) => {
++                let n = FIRED[port as usize].load(Ordering::Acquire);
++                return buf.copy_common_bytes_from_slice(&n.to_ne_bytes());
++            }
++            Handle::SchemeRoot => return Err(Error::new(EBADF)),
++        };
++        let bytes = text.as_bytes();
++        let start = usize::try_from(offset)
++            .unwrap_or(usize::MAX)
++            .min(bytes.len());
++        buf.copy_common_bytes_from_slice(&bytes[start..])
++    }
++
++    fn kwrite(
++        &self,
++        id: usize,
++        buffer: UserSliceRo,
++        _flags: u32,
++        _stored_flags: u32,
++        token: &mut CleanLockToken,
++    ) -> Result<usize> {
++        let handle = *HANDLES.read(token.token()).get(id)?;
++        if let Handle::Balloon = handle {
++            let mut b = [0u8; 32];
++            let n = buffer.copy_common_bytes_to_slice(&mut b)?;
++            let target: u64 = core::str::from_utf8(&b[..n])
++                .ok()
++                .and_then(|t| t.trim().parse().ok())
++                .ok_or(Error::new(EINVAL))?;
++            xen::balloon_to(target).ok_or(Error::new(EIO))?;
++            return Ok(n);
++        }
++        if let Handle::Grant { .. } | Handle::Mapped { .. } = handle {
++            let mut b = [0u8; 32];
++            let n = buffer.copy_common_bytes_to_slice(&mut b)?;
++            let (off, port) = parse_notify(&b[..n]).ok_or(Error::new(EINVAL))?;
++            match HANDLES.write(token.token()).get_mut(id)? {
++                Handle::Grant {
++                    off: o, port: p, ..
++                }
++                | Handle::Mapped {
++                    off: o, port: p, ..
++                } => {
++                    *o = off;
++                    *p = port;
++                }
++                _ => {}
++            }
++            return Ok(n);
++        }
++        let Handle::Evtchn(port) = handle else {
++            return Err(Error::new(EBADF));
++        };
++        if buffer.len() < 8 {
++            return Err(Error::new(EINVAL));
++        }
++        let x = xen::get().ok_or(Error::new(ENODEV))?;
++        if x.evtchn_send(port) < 0 {
++            return Err(Error::new(EIO));
++        }
++        Ok(8)
++    }
++
++    /// The balloon and grant handles are positioned (read like small files); writes to
++    /// them ignore the offset, so a plain write of the target or the notify line works.
++    fn kwriteoff(
++        &self,
++        id: usize,
++        buf: UserSliceRo,
++        offset: u64,
++        flags: u32,
++        stored_flags: u32,
++        token: &mut CleanLockToken,
++    ) -> Result<usize> {
++        let any_offset = matches!(
++            *HANDLES.read(token.token()).get(id)?,
++            Handle::Balloon | Handle::Grant { .. } | Handle::Mapped { .. }
++        );
++        if offset != u64::MAX && !any_offset {
++            return Err(Error::new(ESPIPE));
++        }
++        self.kwrite(id, buf, flags, stored_flags, token)
++    }
++
++    fn fevent(
++        &self,
++        id: usize,
++        _flags: EventFlags,
++        token: &mut CleanLockToken,
++    ) -> Result<EventFlags> {
++        match *HANDLES.read(token.token()).get(id)? {
++            Handle::Evtchn(_) => Ok(EventFlags::empty()),
++            _ => Err(Error::new(EBADF)),
++        }
++    }
++
++    fn close(&self, id: usize, token: &mut CleanLockToken) -> Result<()> {
++        match HANDLES.write(token.token()).remove(id)? {
++            Handle::Evtchn(port) => {
++                let last = BOUND[port as usize].fetch_sub(1, Ordering::AcqRel) == 1;
++                if last && OWNED[port as usize].swap(false, Ordering::AcqRel) {
++                    if let Some(x) = xen::get() {
++                        let r = x.evtchn_close(port);
++                        if r != 0 {
++                            warn!("xen: EVTCHNOP_close({}) failed: {}", port, r);
++                        }
++                    }
++                }
++            }
++            Handle::Mapped {
++                addr,
++                handle,
++                off,
++                port,
++            } => {
++                if let Some(x) = xen::get() {
++                    if off != NO_NOTIFY {
++                        x.mapped_clear_byte(addr, off as usize);
++                        if port != 0 {
++                            x.evtchn_send(port);
++                        }
++                    }
++                    x.unmap_grant(addr, handle);
++                }
++            }
++            Handle::Grant { r, phys, off, port } => {
++                if let Some(x) = xen::get() {
++                    if off != NO_NOTIFY {
++                        x.grant_clear_byte(phys, off as usize);
++                        if port != 0 {
++                            x.evtchn_send(port);
++                        }
++                    }
++                    let kept = x.retry_deferred_grants();
++                    if !x.end_grant_or_defer(r) {
++                        warn!(
++                            "xen: grant {} still in use by the other end; kept, its frame pinned, retried later ({} kept)",
++                            r,
++                            kept + 1
++                        );
++                    }
++                }
++            }
++            _ => {}
++        }
++        Ok(())
++    }
++
++    fn kfpath(&self, id: usize, buf: UserSliceWo, token: &mut CleanLockToken) -> Result<usize> {
++        let path = match *HANDLES.read(token.token()).get(id)? {
++            Handle::Evtchn(port) => format!("kernel.xen:evtchn/{}", port),
++            Handle::Text(name, _) => format!("kernel.xen:{}", name),
++            Handle::Balloon => "kernel.xen:balloon".into(),
++            Handle::Grant { r, .. } => format!("kernel.xen:gnttab/{}", r),
++            Handle::Mapped { addr, .. } => format!("kernel.xen:gntmap/{:#x}", addr),
++            Handle::SchemeRoot => return Err(Error::new(EBADF)),
++        };
++        buf.copy_common_bytes_from_slice(path.as_bytes())
++    }
++}
+diff --git a/src/startup/memory.rs b/src/startup/memory.rs
+index b9d1ef408..83869730c 100644
+--- a/src/startup/memory.rs
++++ b/src/startup/memory.rs
+@@ -205,6 +205,14 @@ pub fn register_memory_region(base: usize, size: usize, kind: BootloaderMemoryKi
+     }
+ }
+ 
++/// RAM pages in the boot memory map (the bootloader's Free entries: for a Xen PVH guest,
++/// the RAM in Xen's map). Xen stage 12b compares it with what Xen actually backs.
++static BOOT_RAM_PAGES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
++
++pub fn boot_ram_pages() -> usize {
++    BOOT_RAM_PAGES.load(core::sync::atomic::Ordering::Relaxed)
++}
++
+ fn register_bootloader_areas(areas_base: usize, areas_size: usize) {
+     let bootloader_areas = unsafe {
+         slice::from_raw_parts(
+@@ -213,6 +221,12 @@ fn register_bootloader_areas(areas_base: usize, areas_size: usize) {
+         )
+     };
+     for bootloader_area in bootloader_areas.iter() {
++        if bootloader_area.kind == BootloaderMemoryKind::Free {
++            BOOT_RAM_PAGES.fetch_add(
++                bootloader_area.size as usize / PAGE_SIZE,
++                core::sync::atomic::Ordering::Relaxed,
++            );
++        }
+         register_memory_region(
+             bootloader_area.base as usize,
+             bootloader_area.size as usize,
+diff --git a/src/startup/mod.rs b/src/startup/mod.rs
+index 2cbdd3325..d6ca4376d 100644
+--- a/src/startup/mod.rs
++++ b/src/startup/mod.rs
+@@ -250,6 +250,12 @@ fn run_userspace(token: &mut CleanLockToken) -> ! {
+     loop {
+         unsafe {
+             interrupt::disable();
++            // Fire expired time-scheme timeouts here as well as from the PIT/LAPIC timer
++            // interrupts, which a Xen PVH guest doesn't get. With interrupts off, as the
++            // timer interrupt does: an event-channel upcall arriving while this holds the
++            // registry or event locks would deadlock on them; calling it
++            // from switch() could run it inside an interrupt.
++            crate::context::timeout::trigger(token);
+             match context::switch(token) {
+                 SwitchResult::Switched => {
+                     interrupt::enable_and_nop();
+diff --git a/src/syscall/futex.rs b/src/syscall/futex.rs
+index 65047d81e..2051e53c2 100644
+--- a/src/syscall/futex.rs
++++ b/src/syscall/futex.rs
+@@ -34,7 +34,17 @@ use super::usercopy::UserSlice;
+ 
+ // Physical address used as key, required if synchronizing across address spaces
+ // (necessitates MAP_SHARED since CoW would invalidate this address).
+-type FutexList = HashMap<PhysicalAddress, Vec<FutexEntry>>;
++//
++// a futex word in private (CoW-able) memory is keyed by address space and virtual address
++// instead. A fork between a waiter's FUTEX_WAIT and the waker's FUTEX_WAKE makes the page CoW;
++// the waker's write (or the wake's own page correction) then moves the word to a new frame, and
++// a wake keyed by that new frame never found the waiter (a lost wakeup).
++#[derive(Clone, Copy, PartialEq, Eq, Hash)]
++pub enum FutexKey {
++    Private { space: usize, addr: usize },
++    Shared(PhysicalAddress),
++}
++type FutexList = HashMap<FutexKey, Vec<FutexEntry>>;
+ 
+ pub struct FutexEntry {
+     // Context to wake up, and compare address spaces.
+@@ -118,6 +128,15 @@ pub fn futex(
+ 
+     let target_physaddr = validate_and_translate_virt(&addr_space_guard, target_virtaddr)
+         .ok_or(Error::new(EFAULT))?;
++    let private = needs_correction;
++    let key = if private {
++        FutexKey::Private {
++            space: Arc::as_ptr(&current_addrsp) as usize,
++            addr,
++        }
++    } else {
++        FutexKey::Shared(target_physaddr)
++    };
+ 
+     match op {
+         // TODO: FUTEX_WAIT_MULTIPLE?
+@@ -153,7 +172,7 @@ pub fn futex(
+                 let futexes = FUTEXES.lock(token.token());
+                 let (mut futexes, mut lock_token) = futexes.into_split();
+                 futexes
+-                    .entry(target_physaddr)
++                    .entry(key)
+                     .or_insert_with(Vec::new)
+                     .push(FutexEntry {
+                         context_lock: Arc::downgrade(&context_lock),
+@@ -208,12 +227,12 @@ pub fn futex(
+ 
+                 drop(addr_space_guard);
+ 
+-                if new_target_physaddr.is_none_or(|new| new != target_physaddr)
++                if new_target_physaddr.is_none_or(|new| !private && new != target_physaddr)
+                     || fetched != expected
+                 {
+                     // The value or physical address is changed before switching, rollback
+                     // TODO: Changing physical address should still be allowed, but our futex can't handle remap
+-                    if let Entry::Occupied(futexes_entry) = futexes.entry(target_physaddr) {
++                    if let Entry::Occupied(futexes_entry) = futexes.entry(key) {
+                         if let Some(futex) = remove_futex_entry(futexes_entry) {
+                             drop(futexes);
+                             if let Some(ctx) = futex.context_lock.upgrade() {
+@@ -239,7 +258,7 @@ pub fn futex(
+             let mut futexes_lock = FUTEXES.lock(token.token());
+             let (futexes_map, _) = futexes_lock.token_split();
+ 
+-            let Entry::Occupied(futexes) = futexes_map.entry(target_physaddr) else {
++            let Entry::Occupied(futexes) = futexes_map.entry(key) else {
+                 return Ok(0);
+             };
+             if remove_futex_entry(futexes).is_none() {
+@@ -266,16 +285,17 @@ pub fn futex(
+                 let mut futexes_map = FUTEXES.lock(token.token());
+                 let (futexes_map, mut token) = futexes_map.token_split();
+ 
+-                if let Entry::Occupied(mut futexes_entry) = futexes_map.entry(target_physaddr) {
++                if let Entry::Occupied(mut futexes_entry) = futexes_map.entry(key) {
+                     let futexes = futexes_entry.get_mut();
+                     let mut i = 0;
+                     // TODO: Use something like retain, once it is possible to tell it when to stop iterating...
+                     while i < futexes.len() && woken < val {
++                        // a dead waiter's entry is dropped without using up a wake
+                         if let Some(ctx) = futexes[i].context_lock.upgrade() {
+                             unblock_context(&ctx, &mut token.token().downgrade());
++                            woken += 1;
+                         }
+                         futexes.swap_remove(i);
+-                        woken += 1;
+                     }
+ 
+                     if futexes.is_empty() {
+@@ -291,7 +311,7 @@ pub fn futex(
+ }
+ 
+ fn remove_futex_entry(
+-    mut futexes_entry: OccupiedEntry<'_, PhysicalAddress, Vec<FutexEntry>>,
++    mut futexes_entry: OccupiedEntry<'_, FutexKey, Vec<FutexEntry>>,
+ ) -> Option<FutexEntry> {
+     let current_lock = context::current();
+     let futexes = futexes_entry.get_mut();
+diff --git a/src/syscall/mod.rs b/src/syscall/mod.rs
+index 5e896017b..53a8f4ee2 100644
+--- a/src/syscall/mod.rs
++++ b/src/syscall/mod.rs
+@@ -277,6 +277,7 @@ pub fn syscall(
+     percpu.inside_syscall.set(false);
+ 
+     if percpu.switch_internals.being_sigkilled.get() {
++        crate::scheme::proc::close_own_exit_handle(token);
+         exit_this_context(None, token);
+     }
+ 
+diff --git a/syscall/src/data.rs b/syscall/src/data.rs
+index 512a5f346..c6d9f2303 100644
+--- a/syscall/src/data.rs
++++ b/syscall/src/data.rs
+@@ -461,6 +461,7 @@ pub enum GlobalSchemes {
+     Proc = 9,
+     Acpi = 10,
+     Dtb = 11,
++    Xen = 12,
+ }
+ impl GlobalSchemes {
+     pub fn try_from_raw(raw: u8) -> Option<Self> {
+@@ -476,6 +477,7 @@ impl GlobalSchemes {
+             9 => Some(Self::Proc),
+             10 => Some(Self::Acpi),
+             11 => Some(Self::Dtb),
++            12 => Some(Self::Xen),
+             _ => None,
+         }
+     }
+@@ -492,6 +494,7 @@ impl GlobalSchemes {
+             Self::Proc => "kernel.proc",
+             Self::Acpi => "kernel.acpi",
+             Self::Dtb => "kernel.dtb",
++            Self::Xen => "kernel.xen",
+         }
+     }
+ }

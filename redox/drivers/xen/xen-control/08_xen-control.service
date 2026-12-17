@@ -1,0 +1,6 @@
+[unit]
+description = "Xen control: power off or reboot when the toolstack asks (qvm-shutdown, qvm-restart)"
+
+[service]
+cmd = "/usr/bin/xen-control"
+type = "oneshot_async"

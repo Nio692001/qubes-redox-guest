@@ -1,0 +1,14 @@
+[package]
+name = "xen-netfrontd"
+version = "0.1.0"
+edition = "2021"
+description = "Xen paravirtual network frontend for Redox (stage 2e)"
+
+[dependencies]
+log.workspace = true
+common = { path = "../../common" }
+daemon = { path = "../../../daemon" }
+driver-network = { path = "../../net/driver-network" }
+redox_event.workspace = true
+redox_syscall = { workspace = true, features = ["std"] }
+libredox.workspace = true

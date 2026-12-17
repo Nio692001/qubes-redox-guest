@@ -1,0 +1,9 @@
+[unit]
+description = "Qubes GUI agent and display: the Redox desktop in a Qubes window"
+requires_weak = [
+    "11_qubesdb-agent.service",
+]
+
+[service]
+cmd = "/usr/bin/qubes-gui"
+type = "notify"

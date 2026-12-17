@@ -1,0 +1,8 @@
+[qubes-redox-guest]
+name=Redox OS guest template (testing)
+baseurl=https://nio692001.github.io/qubes-redox-guest/templates/r4.3/
+enabled=1
+gpgcheck=1
+repo_gpgcheck=0
+gpgkey=file:///etc/qubes/repo-templates/keys/RPM-GPG-KEY-qubes-redox-guest
+metadata_expire=6h

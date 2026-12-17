@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Image Viewer
+Comment=Image viewer for Redox
+Exec=/usr/bin/viewer %f
+Icon=/usr/share/icons/apps/multimedia-photo-viewer.png
+Categories=Graphics;Viewer;
+MimeType=image/png;image/jpeg;image/gif;image/bmp;image/webp;

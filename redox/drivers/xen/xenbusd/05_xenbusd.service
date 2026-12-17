@@ -1,0 +1,9 @@
+[unit]
+description = "Xen xenstore connection (xenbus scheme)"
+requires_weak = [
+    "00_base.target",
+]
+
+[service]
+cmd = "/usr/bin/xenbusd"
+type = { scheme = "xenbus" }

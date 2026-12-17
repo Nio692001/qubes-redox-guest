@@ -1,0 +1,11 @@
+[package]
+name = "xen-balloon"
+version = "0.1.0"
+edition = "2021"
+description = "Qubes memory balancing for Redox: follow memory/target (balloon), report memory/meminfo (meminfo-writer)"
+
+[dependencies]
+common = { path = "../../common" }
+log.workspace = true
+redox_event.workspace = true
+redox_syscall = { workspace = true, features = ["std"] }

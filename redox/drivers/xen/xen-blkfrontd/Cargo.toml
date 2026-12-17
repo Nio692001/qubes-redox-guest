@@ -1,0 +1,15 @@
+[package]
+name = "xen-blkfrontd"
+version = "0.1.0"
+edition = "2021"
+description = "Xen paravirtual disk frontend for Redox (stage 2d)"
+
+[dependencies]
+log.workspace = true
+common = { path = "../../common" }
+daemon = { path = "../../../daemon" }
+driver-block = { path = "../../storage/driver-block" }
+futures.workspace = true
+redox_event.workspace = true
+redox_syscall = { workspace = true, features = ["std"] }
+libredox.workspace = true

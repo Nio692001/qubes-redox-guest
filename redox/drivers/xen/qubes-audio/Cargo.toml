@@ -1,0 +1,19 @@
+[package]
+name = "qubes-audio"
+description = "Qubes audio for a Redox qube: the audiohw driver that plays through dom0 (vchan 4713/4714)"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+log.workspace = true
+libredox.workspace = true
+redox_syscall.workspace = true
+redox-scheme.workspace = true
+
+common = { path = "../../common" }
+daemon = { path = "../../../daemon" }
+scheme-utils = { path = "../../../scheme-utils" }
+xen-vchan = { path = "../xen-vchan" }
+
+[lints]
+workspace = true

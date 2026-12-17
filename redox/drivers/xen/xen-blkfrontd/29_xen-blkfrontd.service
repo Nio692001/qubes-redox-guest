@@ -1,0 +1,9 @@
+[unit]
+description = "Xen PV disk frontend"
+requires_weak = [
+    "05_xenbusd.service",
+]
+
+[service]
+cmd = "/usr/bin/xen-blkfrontd"
+type = "notify"

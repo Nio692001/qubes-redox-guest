@@ -1,0 +1,18 @@
+[package]
+name = "xen-vchan"
+version = "0.1.0"
+edition = "2021"
+description = "libxenvchan-compatible channels for Redox on Xen (stage 4)"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "vchan-test"
+path = "src/bin/vchan-test.rs"
+
+[dependencies]
+common = { path = "../../common" }
+libredox.workspace = true
+redox_event.workspace = true
+redox_syscall = { workspace = true, features = ["std"] }

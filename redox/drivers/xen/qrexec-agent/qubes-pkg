@@ -1,0 +1,38 @@
+#!/usr/bin/sh
+# qubes-pkg: Redox's pkg through the Qubes update proxy, for a template with no
+# network (as dnf and apt are set up in Linux templates). Usage: qubes-pkg update NAME...
+#
+# Guard: the system parts of this
+# image come from the fork's own build and are replaced only by a new tested image,
+# never by pkg. pkg's repository is upstream Redox, whose base, kernel, relibc and
+# loader have none of the Xen and Qubes support. So this wrapper refuses:
+#   - `update` (or `upgrade`) with no package names: that would update every
+#     installed package, the system ones included;
+#   - install, update, upgrade or remove naming a system package (list below).
+# App packages (orbital, orbterm, ...) by name pass through unchanged.
+# QUBES_PKG_FORCE=1 skips the guard (for a deliberate test only).
+SYSTEM="base bootloader initfs installer kernel pkgutils redoxfs relibc"
+refuse() { echo "qubes-pkg: refused: $1" >&2; echo "qubes-pkg: the system packages ($SYSTEM) change only with a new tested image; name the app packages to update." >&2; exit 64; }
+if [ "${QUBES_PKG_FORCE:-}" != 1 ]; then
+  cmd=; names=0
+  for a in "$@"; do
+    case "$a" in
+      -*) continue;;
+    esac
+    if [ -z "$cmd" ]; then cmd=$a; continue; fi
+    names=$((names+1))
+    case "$cmd" in
+      install|update|upgrade|remove)
+        for s in $SYSTEM; do [ "$a" = "$s" ] && refuse "$cmd $a is a system package"; done;;
+    esac
+  done
+  case "$cmd" in
+    update|upgrade) [ "$names" -gt 0 ] || refuse "'$cmd' with no package names would update every package, the system ones too";;
+  esac
+fi
+export HTTP_PROXY=http://127.0.0.1:8082 HTTPS_PROXY=http://127.0.0.1:8082 ALL_PROXY=http://127.0.0.1:8082
+export http_proxy=$HTTP_PROXY https_proxy=$HTTPS_PROXY all_proxy=$ALL_PROXY
+# pkg's default (ureq) backend ignores the proxy variables, so downloads never reached the update
+# proxy (OBSERVED 2026-12-10: "Transport endpoint is not connected"); its cURL backend honours them.
+case " $* " in *" --curl "*) exec pkg "$@";; esac
+exec pkg --curl "$@"

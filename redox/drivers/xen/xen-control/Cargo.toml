@@ -1,0 +1,10 @@
+[package]
+name = "xen-control"
+version = "0.1.0"
+edition = "2021"
+description = "Power off or reboot when the Xen toolstack asks (xenstore control/shutdown), as Linux does"
+
+[dependencies]
+common = { path = "../../common" }
+log.workspace = true
+redox_event.workspace = true

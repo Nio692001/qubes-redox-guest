@@ -1,0 +1,22 @@
+[package]
+name = "qubes-gui"
+description = "Qubes GUI agent and display: the Redox desktop in a Qubes window"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+log.workspace = true
+orbclient.workspace = true
+redox_event.workspace = true
+redox_syscall.workspace = true
+libredox.workspace = true
+
+common = { path = "../../common" }
+daemon = { path = "../../../daemon" }
+driver-graphics = { path = "../../graphics/driver-graphics" }
+inputd = { path = "../../inputd" }
+xen-vchan = { path = "../xen-vchan" }
+png = "0.17"
+
+[lints]
+workspace = true

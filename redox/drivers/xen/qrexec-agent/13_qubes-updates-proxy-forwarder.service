@@ -1,0 +1,9 @@
+[unit]
+description = "Qubes updates proxy forwarder: 127.0.0.1:8082 over qubes.UpdatesProxy (templates)"
+requires_weak = [
+    "12_qrexec-agent.service",
+]
+
+[service]
+cmd = "/usr/bin/qubes-updates-proxy-forwarder"
+type = "oneshot_async"

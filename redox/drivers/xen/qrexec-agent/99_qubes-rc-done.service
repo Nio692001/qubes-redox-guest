@@ -1,0 +1,12 @@
+[unit]
+description = "Qubes boot-finished marker: /var/run/qubes-rc-done after every other service"
+requires_weak = [
+    "31_qubes-gui-session.service",
+    "31_xen-blkfront-hotplug.service",
+]
+
+[service]
+# oneshot: init starts it only after every earlier service has been started
+cmd = "/usr/bin/bash"
+args = ["-c", "mkdir -p /var/run && echo done > /var/run/qubes-rc-done"]
+type = "oneshot"

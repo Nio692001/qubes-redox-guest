@@ -1,0 +1,11 @@
+[unit]
+description = "QubesDB client: qube configuration (network) from dom0"
+requires_weak = [
+    "10_smolnetd.service",
+]
+
+[service]
+# restarted by qubes-supervise; down for good after 5 short runs (under 60 s) in a row
+cmd = "/usr/bin/qubes-supervise"
+args = ["qubesdb-agent", "/usr/bin/qubesdb-agent"]
+type = "oneshot_async"

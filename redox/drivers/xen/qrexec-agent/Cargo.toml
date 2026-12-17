@@ -1,0 +1,14 @@
+[package]
+name = "qrexec-agent"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal Qubes qrexec agent for a Redox qube: dom0 runs commands and services (stage 5)"
+
+[dependencies]
+log.workspace = true
+common = { path = "../../common" }
+xen-vchan = { path = "../xen-vchan" }
+redox_event.workspace = true
+redox_syscall = { workspace = true, features = ["std"] }
+serde_json.workspace = true
+libc.workspace = true

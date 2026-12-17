@@ -1,0 +1,12 @@
+# FIXME rename to 10_netstack.service
+
+[unit]
+description = "Network stack"
+requires_weak = [
+    "00_pcid-spawner.service",
+    "06_xen-netfrontd.service",
+]
+
+[service]
+cmd = "netstack"
+type = "notify"

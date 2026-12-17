@@ -1,0 +1,11 @@
+[package]
+name = "qubesdb-agent"
+version = "0.1.0"
+edition = "2021"
+description = "QubesDB client for a Redox qube: network setup from qubesdb over vchan (stage 4)"
+
+[dependencies]
+log.workspace = true
+common = { path = "../../common" }
+xen-vchan = { path = "../xen-vchan" }
+inputd = { path = "../../inputd" }

@@ -1,0 +1,7 @@
+# /etc/inputrc for the Redox qube (UTF-8 input): let the shell take typed non-ASCII characters
+# (UK £, French and Italian accents) as text. Without this, readline in Redox (no UTF-8
+# locale) reads each such byte as Alt plus a key: £ became Alt+#, which comments out
+# the line and runs it. Debian ships the same three settings.
+set input-meta on
+set output-meta on
+set convert-meta off

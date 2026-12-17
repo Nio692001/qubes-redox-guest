@@ -1,0 +1,5 @@
+#!/usr/bin/sh
+# dom0 pushes the time (e.g. after resume). Redox sets its clock from the clockvm instead of
+# trusting the pushed text: the same correction, through the one parser qubes-sync-time has.
+cat > /dev/null
+exec /usr/bin/qubes-sync-time --once

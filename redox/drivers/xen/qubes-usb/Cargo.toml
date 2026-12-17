@@ -1,0 +1,22 @@
+[package]
+name = "qubes-usb"
+description = "Qubes USB passthrough for a Redox qube: qubes.USBAttach and a USB/IP virtual host controller for Redox's USB drivers"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+common = { path = "../../common" }
+log.workspace = true
+libc.workspace = true
+libredox.workspace = true
+redox_syscall.workspace = true
+redox-scheme.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+
+daemon = { path = "../../../daemon" }
+scheme-utils = { path = "../../../scheme-utils" }
+xhcid = { path = "../../usb/xhcid" }
+
+[lints]
+workspace = true

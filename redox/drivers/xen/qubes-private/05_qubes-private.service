@@ -1,0 +1,6 @@
+[unit]
+description = "Qubes private disk: format on first boot, mount at /scheme/rw, keep /home on it"
+
+[service]
+cmd = "/usr/bin/qubes-private"
+type = "oneshot"

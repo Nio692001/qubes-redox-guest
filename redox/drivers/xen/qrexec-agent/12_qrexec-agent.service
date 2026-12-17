@@ -1,0 +1,11 @@
+[unit]
+description = "Qubes qrexec agent: run commands and RPC services for dom0"
+requires_weak = [
+    "11_qubesdb-agent.service",
+]
+
+[service]
+# restarted by qubes-supervise; down for good after 5 short runs (under 60 s) in a row
+cmd = "/usr/bin/qubes-supervise"
+args = ["qrexec-agent", "/usr/bin/qrexec-agent"]
+type = "oneshot_async"

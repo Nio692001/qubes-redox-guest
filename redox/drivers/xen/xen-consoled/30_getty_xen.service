@@ -1,0 +1,11 @@
+[unit]
+description = "Login on the Xen PV console"
+requires_weak = [
+    "00_ptyd.service",
+    "07_xen-consoled.service",
+]
+
+[service]
+cmd = "getty"
+args = ["/scheme/xencons/0", "-J"]
+type = "oneshot_async"

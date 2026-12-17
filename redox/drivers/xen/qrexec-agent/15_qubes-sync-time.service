@@ -1,0 +1,9 @@
+[unit]
+description = "Qubes clock sync: set the clock from dom0 (qubes.GetDate) at start and every 6 hours"
+requires_weak = [
+    "12_qrexec-agent.service",
+]
+
+[service]
+cmd = "/usr/bin/qubes-sync-time"
+type = "oneshot_async"

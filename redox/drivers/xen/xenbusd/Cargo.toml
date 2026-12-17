@@ -1,0 +1,15 @@
+[package]
+name = "xenbusd"
+version = "0.1.0"
+edition = "2021"
+description = "Xen xenstore client for Redox, serving the xenbus scheme (stage 2b)"
+
+[dependencies]
+log.workspace = true
+common = { path = "../../common" }
+daemon = { path = "../../../daemon" }
+scheme-utils = { path = "../../../scheme-utils" }
+redox-scheme.workspace = true
+redox_event.workspace = true
+redox_syscall = { workspace = true, features = ["std"] }
+libredox.workspace = true

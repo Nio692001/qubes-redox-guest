@@ -1,0 +1,10 @@
+[unit]
+description = "The Redox desktop (Orbital) in the Qubes window, logged in as user"
+requires_weak = [
+    "14_qubes-gui.service",
+    "30_console.target",
+]
+
+[service]
+cmd = "/usr/bin/qubes-gui-session"
+type = "oneshot_async"

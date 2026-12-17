@@ -1,0 +1,3 @@
+#!/usr/bin/sh
+# No GUI session on Redox: nothing to wait for (qvm-run calls this first when a GUI is possible).
+exit 0

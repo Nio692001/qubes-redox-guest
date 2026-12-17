@@ -1,0 +1,8 @@
+[package]
+name = "qfile"
+version = "0.1.0"
+edition = "2021"
+description = "Qubes file copy (qvm-copy) for a Redox qube: qfile-agent and qfile-unpacker (stage 7)"
+
+[lib]
+path = "src/lib.rs"

@@ -1,0 +1,6 @@
+[unit]
+description = "Xen balloon and Qubes meminfo-writer: memory balancing with qmemman"
+
+[service]
+cmd = "/usr/bin/xen-balloon"
+type = "oneshot_async"

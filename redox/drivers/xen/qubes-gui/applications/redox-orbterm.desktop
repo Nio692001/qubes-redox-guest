@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal
+GenericName=Terminal
+Comment=Terminal for Redox
+Exec=/usr/bin/orbterm-qubes
+Icon=/usr/share/icons/apps/utilities-terminal.png
+Categories=System;TerminalEmulator;
