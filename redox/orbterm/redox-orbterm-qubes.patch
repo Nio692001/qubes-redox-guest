@@ -1,0 +1,1012 @@
+diff --git a/src/before_exec.rs b/src/before_exec.rs
+index 0f8f417dd..61da9f0a6 100644
+--- a/src/before_exec.rs
++++ b/src/before_exec.rs
+@@ -1,13 +1,18 @@
+ use std::io;
+ 
++/// Runs in the shell's process before exec, with the pty as stdin/stdout/stderr.
++///
++/// Upstream does setsid + TIOCSCTTY. On this Redox, TIOCSCTTY hands ptyd the process
++/// group of a short-lived helper process, and the pty's foreground group stays 0, so the
++/// shell finds itself "in the background", turns job control off, and Ctrl+C reaches no
++/// one. Instead: a new session, and the pty's foreground group set to the shell's own
++/// (ptyd then signals that group by number, and the shell moves it to each job it runs).
+ pub fn before_exec() -> io::Result<()> {
+     unsafe {
+         if libc::setsid() < 0 {
+             panic!("setsid: {:?}", io::Error::last_os_error());
+         }
+-        if libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+-            panic!("ioctl: {:?}", io::Error::last_os_error());
+-        }
++        let _ = libc::tcsetpgrp(0, libc::getpid());
+     }
+ 
+     Ok(())
+diff --git a/src/console.rs b/src/console.rs
+index 91720a0c5..4c50499e0 100644
+--- a/src/console.rs
++++ b/src/console.rs
+@@ -27,6 +27,7 @@ pub struct Console {
+     pub mouse_y: u16,
+     pub mouse_left: bool,
+     pub ctrl: bool,
++    pub shift: bool,
+     pub input: Vec<u8>,
+     pub block_width: usize,
+     pub block_height: usize,
+@@ -105,6 +106,7 @@ impl Console {
+             mouse_y: 0,
+             mouse_left: false,
+             ctrl: false,
++            shift: false,
+             input: Vec::new(),
+             block_width,
+             block_height,
+@@ -116,6 +118,18 @@ impl Console {
+         }
+     }
+ 
++    /// Text is selected (a click alone selects nothing).
++    pub fn has_selection(&self) -> bool {
++        matches!(self.selection, Some((a, b)) if a != b)
++    }
++
++    fn paste(&mut self) -> Vec<u8> {
++        self.window
++            .clipboard()
++            .map_or(String::new(), |(_kind, text)| text)
++            .into_bytes()
++    }
++
+     pub fn selection_text(&self) -> String {
+         let mut string = String::new();
+         if let Some(selection) = self.selection {
+@@ -149,8 +163,11 @@ impl Console {
+ 
+                     // Copy with ctrl-shift-c
+                     'C' if self.ctrl => {
+-                        let text = self.selection_text();
+-                        self.window.set_clipboard(&text, MediaKind::Text);
++                        // Nothing selected: keep what the clipboard has.
++                        if self.has_selection() {
++                            let text = self.selection_text();
++                            self.window.set_clipboard(&text, MediaKind::Text);
++                        }
+                         '\0'
+                     }
+                     // Paste with ctrl-shift-v
+@@ -181,6 +198,28 @@ impl Console {
+ 
+                 if key_event.scancode == 0x1D {
+                     self.ctrl = key_event.pressed;
++                } else if key_event.scancode == orbclient::K_LEFT_SHIFT
++                    || key_event.scancode == orbclient::K_RIGHT_SHIFT
++                {
++                    self.shift = key_event.pressed;
++                } else if key_event.pressed && self.ctrl && !self.shift && ctrl_letter(key_event.scancode).is_some() {
++                    // Ctrl with a letter (Orbital sends no text for these, so upstream sent
++                    // nothing at all, not even Ctrl+C). Ctrl+C copies when text is selected
++                    // and interrupts otherwise; Ctrl+V pastes; any other letter is its
++                    // control character, as in a Linux terminal.
++                    let letter = ctrl_letter(key_event.scancode).unwrap();
++                    match letter {
++                        b'c' if self.has_selection() => {
++                            let text = self.selection_text();
++                            self.window.set_clipboard(&text, MediaKind::Text);
++                            next_selection = None;
++                        }
++                        b'v' => {
++                            let text = self.paste();
++                            buf.extend_from_slice(&text);
++                        }
++                        l => buf.push(l - b'a' + 1),
++                    }
+                 } else if key_event.pressed {
+                     match key_event.scancode {
+                         orbclient::K_0 if self.ctrl => {
+@@ -827,3 +866,16 @@ impl Console {
+         self.changed.clear();
+     }
+ }
++
++/// The letter on a key, by its scancode (US layout, as Orbital's keymap).
++fn ctrl_letter(scancode: u8) -> Option<u8> {
++    use orbclient::*;
++    const KEYS: [(u8, u8); 26] = [
++        (K_A, b'a'), (K_B, b'b'), (K_C, b'c'), (K_D, b'd'), (K_E, b'e'), (K_F, b'f'),
++        (K_G, b'g'), (K_H, b'h'), (K_I, b'i'), (K_J, b'j'), (K_K, b'k'), (K_L, b'l'),
++        (K_M, b'm'), (K_N, b'n'), (K_O, b'o'), (K_P, b'p'), (K_Q, b'q'), (K_R, b'r'),
++        (K_S, b's'), (K_T, b't'), (K_U, b'u'), (K_V, b'v'), (K_W, b'w'), (K_X, b'x'),
++        (K_Y, b'y'), (K_Z, b'z'),
++    ];
++    KEYS.iter().find(|(k, _)| *k == scancode).map(|(_, l)| *l)
++}
+diff --git a/src/eintr.rs b/src/eintr.rs
+new file mode 100644
+index 000000000..5370706de
+--- /dev/null
++++ b/src/eintr.rs
+@@ -0,0 +1,512 @@
++use std::io::{self, ErrorKind};
++
++#[cfg_attr(not(target_os = "redox"), allow(dead_code))]
++pub const CHILD_POLL_INTERVAL_NS: u64 = 200_000_000;
++#[cfg_attr(not(target_os = "redox"), allow(dead_code))]
++pub const PENDING_WRITE_RETRY_NS: u64 = 10_000_000;
++
++/// Outcome of reading a blocking event-queue item when signals may interrupt waits.
++#[cfg_attr(not(target_os = "redox"), allow(dead_code))]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum QueueStep<T> {
++    Event(T),
++    Interrupted,
++}
++
++/// Outcome of flushing pending terminal input to a non-blocking PTY master.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum WriteOutcome {
++    Drained,
++    Blocked,
++}
++
++/// Active one-shot monotonic timer cadence for child polling / deferred PTY writes.
++#[cfg_attr(not(target_os = "redox"), allow(dead_code))]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum TimerCadence {
++    Unarmed,
++    IdleChildPoll,
++    WriteRetry,
++}
++
++/// Classify a Redox `EventQueue` read so `EINTR` resumes the loop while other errors propagate.
++#[cfg_attr(not(target_os = "redox"), allow(dead_code))]
++pub fn classify_event_errno<T, E>(
++    res: Result<T, E>,
++    errno_of: impl FnOnce(&E) -> i32,
++    eintr_errno: i32,
++) -> Result<QueueStep<T>, E> {
++    match res {
++        Ok(event) => Ok(QueueStep::Event(event)),
++        Err(ref err) if errno_of(err) == eintr_errno => Ok(QueueStep::Interrupted),
++        Err(err) => Err(err),
++    }
++}
++
++/// Poll `Child::try_wait()` retrying `EINTR` so signal interruptions never mask child exit.
++pub fn poll_child_exited<S>(mut try_wait: impl FnMut() -> io::Result<Option<S>>) -> io::Result<bool> {
++    match retry_eintr(&mut try_wait) {
++        Ok(Some(_)) => Ok(true),
++        Ok(None) => Ok(false),
++        Err(err) if err.kind() == ErrorKind::WouldBlock => Ok(false),
++        Err(err) => Err(err),
++    }
++}
++
++/// Flush as much of `pending` as the non-blocking PTY master accepts, preserving unwritten bytes.
++pub fn drain_input_nonblocking<W: io::Write>(
++    writer: &mut W,
++    pending: &mut Vec<u8>,
++) -> io::Result<WriteOutcome> {
++    if pending.is_empty() {
++        return Ok(WriteOutcome::Drained);
++    }
++
++    let mut written = 0usize;
++    let outcome = loop {
++        if written >= pending.len() {
++            break Ok(WriteOutcome::Drained);
++        }
++        match retry_eintr(|| writer.write(&pending[written..])) {
++            Ok(0) => {
++                break Err(io::Error::new(
++                    ErrorKind::WriteZero,
++                    "failed to write terminal input to master PTY",
++                ));
++            }
++            Ok(n) => {
++                written += n;
++            }
++            Err(err) if err.kind() == ErrorKind::WouldBlock => {
++                break Ok(WriteOutcome::Blocked);
++            }
++            Err(err) => break Err(err),
++        }
++    };
++
++    if written > 0 {
++        pending.drain(..written);
++    }
++    if matches!(outcome, Ok(WriteOutcome::Drained)) {
++        let _ = retry_eintr(|| writer.flush());
++    }
++    outcome
++}
++
++/// Decide whether the one-shot monotonic timer needs (re-)arming for child polling or write retry.
++#[cfg_attr(not(target_os = "redox"), allow(dead_code))]
++pub fn desired_timer_arm(
++    current: TimerCadence,
++    has_pending_input: bool,
++    idle_poll_ns: u64,
++    write_retry_ns: u64,
++) -> Option<(TimerCadence, u64)> {
++    let (target, delay_ns) = if has_pending_input {
++        (TimerCadence::WriteRetry, write_retry_ns)
++    } else {
++        (TimerCadence::IdleChildPoll, idle_poll_ns)
++    };
++    if current == target {
++        None
++    } else {
++        Some((target, delay_ns))
++    }
++}
++
++/// Advance a 16-byte Redox `TimeSpec` (`i64` secs + `i32` nsecs + 4 zero pad bytes) by `delta_ns`.
++#[cfg_attr(not(target_os = "redox"), allow(dead_code))]
++pub fn add_timespec_ns(cur: [u8; 16], delta_ns: u64) -> [u8; 16] {
++    const NSEC_PER_SEC: u64 = 1_000_000_000;
++    let sec = i64::from_le_bytes([
++        cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], cur[6], cur[7],
++    ]);
++    let nsec = i32::from_le_bytes([cur[8], cur[9], cur[10], cur[11]]) as i64;
++    let extra_secs_u64 = delta_ns / NSEC_PER_SEC;
++    let extra_secs = if extra_secs_u64 > i64::MAX as u64 {
++        i64::MAX
++    } else {
++        extra_secs_u64 as i64
++    };
++    let extra_nsec = (delta_ns % NSEC_PER_SEC) as i64;
++    let nsec_sum = nsec + extra_nsec;
++    let carry_secs = nsec_sum.div_euclid(NSEC_PER_SEC as i64);
++    let rem_nsec = nsec_sum.rem_euclid(NSEC_PER_SEC as i64);
++
++    let (new_sec, new_nsec) = match sec
++        .checked_add(extra_secs)
++        .and_then(|s| s.checked_add(carry_secs))
++    {
++        Some(s) => (s, rem_nsec as i32),
++        None => (i64::MAX, (NSEC_PER_SEC - 1) as i32),
++    };
++
++    let mut out = [0u8; 16];
++    out[0..8].copy_from_slice(&new_sec.to_le_bytes());
++    out[8..12].copy_from_slice(&new_nsec.to_le_bytes());
++    out
++}
++
++/// Fill `buf` completely while retrying any `EINTR` interruption.
++#[cfg_attr(not(target_os = "redox"), allow(dead_code))]
++pub fn read_exact_retry_eintr<R: io::Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<()> {
++    let mut done = 0usize;
++    while done < buf.len() {
++        match retry_eintr(|| reader.read(&mut buf[done..])) {
++            Ok(0) => {
++                return Err(io::Error::new(
++                    ErrorKind::UnexpectedEof,
++                    "failed to fill whole buffer",
++                ));
++            }
++            Ok(n) => done += n,
++            Err(err) => return Err(err),
++        }
++    }
++    Ok(())
++}
++
++/// Write all of `buf` while retrying any `EINTR` interruption.
++#[cfg_attr(not(target_os = "redox"), allow(dead_code))]
++pub fn write_all_retry_eintr<W: io::Write>(writer: &mut W, buf: &[u8]) -> io::Result<()> {
++    let mut done = 0usize;
++    while done < buf.len() {
++        match retry_eintr(|| writer.write(&buf[done..])) {
++            Ok(0) => {
++                return Err(io::Error::new(
++                    ErrorKind::WriteZero,
++                    "failed to write whole buffer",
++                ));
++            }
++            Ok(n) => done += n,
++            Err(err) => return Err(err),
++        }
++    }
++    Ok(())
++}
++
++/// Retry an I/O or libc operation while it fails with `ErrorKind::Interrupted` (`EINTR`).
++pub fn retry_eintr<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
++    loop {
++        match op() {
++            Err(ref err) if err.kind() == ErrorKind::Interrupted => continue,
++            other => return other,
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::collections::VecDeque;
++
++    const EINTR: i32 = 4;
++    const EIO: i32 = 5;
++
++    fn make_ts(sec: i64, nsec: i32, tail: [u8; 4]) -> [u8; 16] {
++        let mut buf = [0u8; 16];
++        buf[0..8].copy_from_slice(&sec.to_le_bytes());
++        buf[8..12].copy_from_slice(&nsec.to_le_bytes());
++        buf[12..16].copy_from_slice(&tail);
++        buf
++    }
++
++    struct MockWriter {
++        results: VecDeque<io::Result<usize>>,
++        flushes: usize,
++        written: Vec<u8>,
++    }
++
++    impl MockWriter {
++        fn new(results: Vec<io::Result<usize>>) -> Self {
++            Self {
++                results: results.into(),
++                flushes: 0,
++                written: Vec::new(),
++            }
++        }
++    }
++
++    impl io::Write for MockWriter {
++        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++            let next = self
++                .results
++                .pop_front()
++                .expect("unexpected extra write call");
++            match next {
++                Ok(n) => {
++                    let take = n.min(buf.len());
++                    self.written.extend_from_slice(&buf[..take]);
++                    Ok(take)
++                }
++                Err(err) => Err(err),
++            }
++        }
++
++        fn flush(&mut self) -> io::Result<()> {
++            self.flushes += 1;
++            Ok(())
++        }
++    }
++
++    #[test]
++    fn classify_event_errno_distinguishes_eintr_from_fatal_errors() {
++        assert_eq!(
++            classify_event_errno::<_, i32>(Ok(42usize), |e| *e, EINTR),
++            Ok(QueueStep::Event(42usize))
++        );
++        assert_eq!(
++            classify_event_errno::<usize, i32>(Err(EINTR), |e| *e, EINTR),
++            Ok(QueueStep::Interrupted)
++        );
++        assert_eq!(
++            classify_event_errno::<usize, i32>(Err(EIO), |e| *e, EINTR),
++            Err(EIO)
++        );
++    }
++
++    #[test]
++    fn poll_child_exited_retries_eintr_until_real_status() {
++        let mut seq: VecDeque<io::Result<Option<i32>>> = VecDeque::from([
++            Err(io::Error::from(ErrorKind::Interrupted)),
++            Err(io::Error::from(ErrorKind::Interrupted)),
++            Ok(Some(0)),
++        ]);
++        let mut calls = 0usize;
++        let exited = poll_child_exited(|| {
++            calls += 1;
++            seq.pop_front().unwrap()
++        })
++        .expect("should retry past EINTR and observe exit");
++        assert!(exited);
++        assert_eq!(calls, 3);
++
++        assert_eq!(
++            poll_child_exited::<i32>(|| Ok(None)).expect("running"),
++            false
++        );
++        assert_eq!(
++            poll_child_exited::<i32>(|| Err(io::Error::from(ErrorKind::WouldBlock)))
++                .expect("wouldblock"),
++            false
++        );
++
++        let mut intr_then_wb: VecDeque<io::Result<Option<i32>>> = VecDeque::from([
++            Err(io::Error::from(ErrorKind::Interrupted)),
++            Err(io::Error::from(ErrorKind::WouldBlock)),
++        ]);
++        assert_eq!(
++            poll_child_exited(|| intr_then_wb.pop_front().unwrap())
++                .expect("EINTR then WouldBlock"),
++            false
++        );
++        assert!(intr_then_wb.is_empty());
++
++        let fatal = poll_child_exited::<i32>(|| Err(io::Error::from(ErrorKind::PermissionDenied)));
++        assert_eq!(fatal.unwrap_err().kind(), ErrorKind::PermissionDenied);
++    }
++
++    #[test]
++    fn add_timespec_ns_carries_nanoseconds_and_saturates() {
++        let carry = add_timespec_ns(make_ts(10, 950_000_000, [0xaa; 4]), 200_000_000);
++        assert_eq!(carry, make_ts(11, 150_000_000, [0; 4]));
++
++        let no_carry = add_timespec_ns(make_ts(10, 0, [0x55; 4]), 10_000_000);
++        assert_eq!(no_carry, make_ts(10, 10_000_000, [0; 4]));
++
++        let sat = add_timespec_ns(make_ts(i64::MAX, 900_000_000, [0; 4]), 500_000_000);
++        assert_eq!(sat, make_ts(i64::MAX, 999_999_999, [0; 4]));
++    }
++
++    #[test]
++    fn desired_timer_arm_switches_between_idle_poll_and_write_retry() {
++        assert_eq!(
++            desired_timer_arm(
++                TimerCadence::Unarmed,
++                false,
++                CHILD_POLL_INTERVAL_NS,
++                PENDING_WRITE_RETRY_NS
++            ),
++            Some((TimerCadence::IdleChildPoll, CHILD_POLL_INTERVAL_NS))
++        );
++        assert_eq!(
++            desired_timer_arm(
++                TimerCadence::IdleChildPoll,
++                false,
++                CHILD_POLL_INTERVAL_NS,
++                PENDING_WRITE_RETRY_NS
++            ),
++            None
++        );
++        assert_eq!(
++            desired_timer_arm(
++                TimerCadence::IdleChildPoll,
++                true,
++                CHILD_POLL_INTERVAL_NS,
++                PENDING_WRITE_RETRY_NS
++            ),
++            Some((TimerCadence::WriteRetry, PENDING_WRITE_RETRY_NS))
++        );
++        assert_eq!(
++            desired_timer_arm(
++                TimerCadence::WriteRetry,
++                true,
++                CHILD_POLL_INTERVAL_NS,
++                PENDING_WRITE_RETRY_NS
++            ),
++            None
++        );
++        assert_eq!(
++            desired_timer_arm(
++                TimerCadence::WriteRetry,
++                false,
++                CHILD_POLL_INTERVAL_NS,
++                PENDING_WRITE_RETRY_NS
++            ),
++            Some((TimerCadence::IdleChildPoll, CHILD_POLL_INTERVAL_NS))
++        );
++        assert_eq!(
++            desired_timer_arm(
++                TimerCadence::Unarmed,
++                true,
++                CHILD_POLL_INTERVAL_NS,
++                PENDING_WRITE_RETRY_NS
++            ),
++            Some((TimerCadence::WriteRetry, PENDING_WRITE_RETRY_NS))
++        );
++    }
++
++    #[test]
++    fn silent_child_exit_detected_on_timer_without_window_or_pty_events() {
++        let mut queue: VecDeque<Result<&'static str, i32>> =
++            VecDeque::from([Ok("timer"), Ok("timer"), Ok("timer")]);
++        let mut waits: VecDeque<io::Result<Option<i32>>> = VecDeque::from([
++            Err(io::Error::from(ErrorKind::Interrupted)),
++            Ok(None),
++            Ok(Some(0)),
++        ]);
++
++        let mut cadence = desired_timer_arm(
++            TimerCadence::Unarmed,
++            false,
++            CHILD_POLL_INTERVAL_NS,
++            PENDING_WRITE_RETRY_NS,
++        )
++        .expect("initial idle timer armed")
++        .0;
++        let mut timer_wakeups = 0usize;
++        while let Some(res) = queue.pop_front() {
++            match classify_event_errno(res, |e| *e, EINTR).expect("queue step") {
++                QueueStep::Event("timer") => {
++                    timer_wakeups += 1;
++                    cadence = TimerCadence::Unarmed;
++                }
++                QueueStep::Event(_) | QueueStep::Interrupted => {}
++            }
++            if poll_child_exited(|| waits.pop_front().unwrap()).expect("try_wait") {
++                break;
++            }
++            if let Some((next, _)) = desired_timer_arm(
++                cadence,
++                false,
++                CHILD_POLL_INTERVAL_NS,
++                PENDING_WRITE_RETRY_NS,
++            ) {
++                cadence = next;
++            }
++        }
++        assert_eq!(timer_wakeups, 2);
++        assert!(waits.is_empty());
++    }
++
++    #[test]
++    fn drain_input_nonblocking_handles_short_writes_eintr_and_backpressure() {
++        let mut pending = b"abcdefghij".to_vec();
++        let mut writer = MockWriter::new(vec![
++            Ok(3),
++            Err(io::Error::from(ErrorKind::Interrupted)),
++            Ok(2),
++            Err(io::Error::from(ErrorKind::WouldBlock)),
++        ]);
++        let first = drain_input_nonblocking(&mut writer, &mut pending).expect("blocked stays Ok");
++        assert_eq!(first, WriteOutcome::Blocked);
++        assert_eq!(pending, b"fghij");
++        assert_eq!(writer.written, b"abcde");
++        assert_eq!(writer.flushes, 0);
++
++        writer.results.push_back(Ok(5));
++        let second = drain_input_nonblocking(&mut writer, &mut pending).expect("second write drains");
++        assert_eq!(second, WriteOutcome::Drained);
++        assert!(pending.is_empty());
++        assert_eq!(writer.written, b"abcdefghij");
++        assert_eq!(writer.flushes, 1);
++    }
++
++    #[test]
++    fn drain_input_nonblocking_preserves_all_bytes_on_immediate_wouldblock() {
++        let mut pending = b"hello".to_vec();
++        let mut writer = MockWriter::new(vec![Err(io::Error::from(ErrorKind::WouldBlock))]);
++        let res = drain_input_nonblocking(&mut writer, &mut pending).expect("wouldblock is Ok");
++        assert_eq!(res, WriteOutcome::Blocked);
++        assert_eq!(pending, b"hello");
++        assert_eq!(writer.flushes, 0);
++    }
++
++    #[test]
++    fn drain_input_nonblocking_errors_on_write_zero_and_fatal_preserving_unwritten() {
++        let mut pending_zero = b"abcd".to_vec();
++        let mut zero_writer = MockWriter::new(vec![Ok(0)]);
++        let err_zero = drain_input_nonblocking(&mut zero_writer, &mut pending_zero).unwrap_err();
++        assert_eq!(err_zero.kind(), ErrorKind::WriteZero);
++        assert_eq!(pending_zero, b"abcd");
++
++        let mut pending_fatal = b"abcdef".to_vec();
++        let mut fatal_writer =
++            MockWriter::new(vec![Ok(2), Err(io::Error::from(ErrorKind::BrokenPipe))]);
++        let err_fatal =
++            drain_input_nonblocking(&mut fatal_writer, &mut pending_fatal).unwrap_err();
++        assert_eq!(err_fatal.kind(), ErrorKind::BrokenPipe);
++        assert_eq!(pending_fatal, b"cdef");
++        assert_eq!(fatal_writer.flushes, 0);
++    }
++
++    #[test]
++    fn drain_input_nonblocking_noop_on_empty_buffer() {
++        let mut pending = Vec::new();
++        let mut writer = MockWriter::new(vec![]);
++        let res = drain_input_nonblocking(&mut writer, &mut pending).expect("empty drains cleanly");
++        assert_eq!(res, WriteOutcome::Drained);
++        assert_eq!(writer.flushes, 0);
++    }
++
++    #[test]
++    fn retry_eintr_retries_only_interrupted_errors() {
++        let mut attempts = 0usize;
++        let val = retry_eintr(|| {
++            attempts += 1;
++            if attempts < 3 {
++                Err(io::Error::from(ErrorKind::Interrupted))
++            } else {
++                Ok(77usize)
++            }
++        })
++        .expect("retries past two EINTRs");
++        assert_eq!(val, 77);
++        assert_eq!(attempts, 3);
++
++        let mut nonblock_attempts = 0usize;
++        let wouldblock = retry_eintr::<usize>(|| {
++            nonblock_attempts += 1;
++            Err(io::Error::from(ErrorKind::WouldBlock))
++        });
++        assert_eq!(wouldblock.unwrap_err().kind(), ErrorKind::WouldBlock);
++        assert_eq!(nonblock_attempts, 1);
++
++        let mut fatal_attempts = 0usize;
++        let fatal = retry_eintr::<usize>(|| {
++            fatal_attempts += 1;
++            Err(io::Error::from(ErrorKind::BrokenPipe))
++        });
++        assert_eq!(fatal.unwrap_err().kind(), ErrorKind::BrokenPipe);
++        assert_eq!(fatal_attempts, 1);
++    }
++}
+diff --git a/src/getpty.rs b/src/getpty.rs
+index db745a450..d4c3ad788 100644
+--- a/src/getpty.rs
++++ b/src/getpty.rs
+@@ -1,9 +1,29 @@
++use std::io::{self, Error};
+ use std::os::unix::io::RawFd;
+ 
++use crate::eintr::retry_eintr;
++
++/// Update the PTY window dimensions, retrying any signal interruption (`EINTR`).
++pub fn set_winsize(master_fd: RawFd, rows: u16, cols: u16) {
++    let size = libc::winsize {
++        ws_row: rows as libc::c_ushort,
++        ws_col: cols as libc::c_ushort,
++        ws_xpixel: 0,
++        ws_ypixel: 0,
++    };
++    retry_eintr(|| unsafe {
++        if libc::ioctl(master_fd, libc::TIOCSWINSZ, &size as *const libc::winsize) < 0 {
++            Err(io::Error::last_os_error())
++        } else {
++            Ok(())
++        }
++    })
++    .unwrap_or_else(|err| panic!("ioctl: {:?}", err));
++}
++
+ pub fn getpty(columns: u32, lines: u32) -> (RawFd, String) {
+     use std::ffi::CStr;
+     use std::fs::OpenOptions;
+-    use std::io::{self, Error};
+     use std::os::unix::fs::OpenOptionsExt;
+     use std::os::unix::io::IntoRawFd;
+ 
+@@ -13,33 +33,33 @@ pub fn getpty(columns: u32, lines: u32) -> (RawFd, String) {
+         fn unlockpt(fd: libc::c_int) -> libc::c_int;
+     }
+ 
+-    let master_fd = OpenOptions::new()
+-        .read(true)
+-        .write(true)
+-        .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK)
+-        .open("/dev/ptmx")
+-        .unwrap()
+-        .into_raw_fd();
+-    unsafe {
++    let master_fd = retry_eintr(|| {
++        OpenOptions::new()
++            .read(true)
++            .write(true)
++            .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK)
++            .open("/dev/ptmx")
++    })
++    .unwrap()
++    .into_raw_fd();
++    retry_eintr(|| unsafe {
+         if grantpt(master_fd) < 0 {
+-            panic!("grantpt: {:?}", Error::last_os_error());
++            Err(Error::last_os_error())
++        } else {
++            Ok(())
+         }
++    })
++    .unwrap_or_else(|err| panic!("grantpt: {:?}", err));
++    retry_eintr(|| unsafe {
+         if unlockpt(master_fd) < 0 {
+-            panic!("unlockpt: {:?}", Error::last_os_error());
++            Err(Error::last_os_error())
++        } else {
++            Ok(())
+         }
+-    }
++    })
++    .unwrap_or_else(|err| panic!("unlockpt: {:?}", err));
+ 
+-    unsafe {
+-        let size = libc::winsize {
+-            ws_row: lines as libc::c_ushort,
+-            ws_col: columns as libc::c_ushort,
+-            ws_xpixel: 0,
+-            ws_ypixel: 0,
+-        };
+-        if libc::ioctl(master_fd, libc::TIOCSWINSZ, &size as *const libc::winsize) < 0 {
+-            panic!("ioctl: {:?}", io::Error::last_os_error());
+-        }
+-    }
++    set_winsize(master_fd, lines as u16, columns as u16);
+ 
+     let tty_path = unsafe {
+         CStr::from_ptr(ptsname(master_fd))
+diff --git a/src/handle.rs b/src/handle.rs
+index 23a35921f..0c3e91fad 100644
+--- a/src/handle.rs
++++ b/src/handle.rs
+@@ -1,21 +1,53 @@
+ use orbclient::event::EventOption;
+ use std::fs::File;
+-use std::io::{self, ErrorKind, Read, Write};
++use std::io::{self, ErrorKind, Read};
+ use std::os::unix::io::{FromRawFd, RawFd};
+ use std::process::Child;
+ 
+ use crate::console::Console;
++use crate::eintr::{drain_input_nonblocking, poll_child_exited, retry_eintr};
++use crate::getpty::set_winsize;
++
++#[cfg(target_os = "redox")]
++fn sync_monotonic_timer(
++    timer: &mut File,
++    cadence: &mut crate::eintr::TimerCadence,
++    has_pending_input: bool,
++) {
++    use crate::eintr::{
++        add_timespec_ns, desired_timer_arm, read_exact_retry_eintr, write_all_retry_eintr,
++        CHILD_POLL_INTERVAL_NS, PENDING_WRITE_RETRY_NS,
++    };
++
++    if let Some((next, delay_ns)) = desired_timer_arm(
++        *cadence,
++        has_pending_input,
++        CHILD_POLL_INTERVAL_NS,
++        PENDING_WRITE_RETRY_NS,
++    ) {
++        let mut now = [0u8; 16];
++        read_exact_retry_eintr(timer, &mut now).expect("terminal: failed to read monotonic timer");
++        let deadline = add_timespec_ns(now, delay_ns);
++        write_all_retry_eintr(timer, &deadline).expect("terminal: failed to arm monotonic timer");
++        *cadence = next;
++    }
++}
+ 
+ #[cfg(target_os = "redox")]
+ pub fn handle(console: &mut Console, master_fd: RawFd, process: &mut Child) {
++    use std::fs::OpenOptions;
++    use std::os::unix::fs::OpenOptionsExt;
+     use std::os::unix::io::AsRawFd;
+ 
+     use event::{EventFlags, EventQueue};
+ 
++    use crate::eintr::{classify_event_errno, QueueStep, TimerCadence};
++
+     event::user_data! {
+         enum EventSource {
+             Window,
+             Master,
++            Timer,
+         }
+     };
+ 
+@@ -29,7 +61,19 @@ pub fn handle(console: &mut Console, master_fd: RawFd, process: &mut Child) {
+     event_queue.subscribe(master_fd as usize, EventSource::Master, EventFlags::READ)
+         .expect("terminal: failed to fevent master PTY");
+ 
+-    let mut handle_event = |event_source: EventSource| -> bool {
++    let mut timer = retry_eintr(|| {
++        OpenOptions::new()
++            .read(true)
++            .write(true)
++            .custom_flags(libc::O_CLOEXEC)
++            .open(format!("/scheme/time/{}", libc::CLOCK_MONOTONIC))
++    })
++    .expect("terminal: failed to open monotonic timer");
++    event_queue
++        .subscribe(timer.as_raw_fd() as usize, EventSource::Timer, EventFlags::READ)
++        .expect("terminal: failed to fevent monotonic timer");
++
++    let handle_event = |console: &mut Console, master: &mut File, event_source: EventSource| -> bool {
+         match event_source {
+             EventSource::Window => for event in console.window.events() {
+                 let event_option = event.to_option();
+@@ -44,23 +88,17 @@ pub fn handle(console: &mut Console, master_fd: RawFd, process: &mut Child) {
+                 }
+ 
+                 if console_w != console.ransid.state.w || console_h != console.ransid.state.h {
+-                    unsafe {
+-                        let size = libc::winsize {
+-                            ws_row: console.ransid.state.h as libc::c_ushort,
+-                            ws_col: console.ransid.state.w as libc::c_ushort,
+-                            ws_xpixel: 0,
+-                            ws_ypixel: 0,
+-                        };
+-                        if libc::ioctl(master_fd, libc::TIOCSWINSZ, &size as *const libc::winsize) < 0 {
+-                            panic!("ioctl: {:?}", io::Error::last_os_error());
+-                        }
+-                    }
++                    set_winsize(
++                        master_fd,
++                        console.ransid.state.h as u16,
++                        console.ransid.state.w as u16,
++                    );
+                 }
+             }
+             EventSource::Master => {
+                 let mut packet = [0; 4096];
+                 loop {
+-                    let count = match master.read(&mut packet) {
++                    let count = match retry_eintr(|| master.read(&mut packet)) {
+                         Ok(0) => return false,
+                         Ok(count) => count,
+                         Err(ref err) if err.kind() == ErrorKind::WouldBlock => break,
+@@ -75,46 +113,54 @@ pub fn handle(console: &mut Console, master_fd: RawFd, process: &mut Child) {
+                     }
+                 }
+             }
++            EventSource::Timer => {}
+         }
+ 
+-        if !console.input.is_empty() {
+-            if let Err(err) = master.write(&console.input) {
+-                let term_stderr = io::stderr();
+-                let mut term_stderr = term_stderr.lock();
+-                let _ = writeln!(term_stderr, "terminal: failed to write stdin: {:?}", err);
+-                return false;
+-            }
+-            let _ = master.flush();
+-            console.input.clear();
++        if let Err(err) = drain_input_nonblocking(master, &mut console.input) {
++            use std::io::Write;
++            let term_stderr = io::stderr();
++            let mut term_stderr = term_stderr.lock();
++            let _ = writeln!(term_stderr, "terminal: failed to write stdin: {:?}", err);
++            return false;
+         }
+ 
+         true
+     };
+ 
+-    handle_event(EventSource::Window);
+-    handle_event(EventSource::Master);
+-
+-    'events: for event_res in event_queue {
+-        let event = event_res.expect("terminal: failed to read event queue");
++    let mut timer_cadence = TimerCadence::Unarmed;
++    if handle_event(console, &mut master, EventSource::Window)
++        && handle_event(console, &mut master, EventSource::Master)
++        && !poll_child_exited(|| process.try_wait())
++            .unwrap_or_else(|err| panic!("terminal: failed to wait on child: {:?}", err))
++    {
++        sync_monotonic_timer(&mut timer, &mut timer_cadence, !console.input.is_empty());
++
++        'events: for event_res in event_queue {
++            match classify_event_errno(event_res, |err| err.errno(), libc::EINTR) {
++                Ok(QueueStep::Event(event)) => {
++                    if event.user_data == EventSource::Timer {
++                        timer_cadence = TimerCadence::Unarmed;
++                    }
++                    if !handle_event(console, &mut master, event.user_data) {
++                        break 'events;
++                    }
++                }
++                Ok(QueueStep::Interrupted) => {}
++                Err(err) => panic!("terminal: failed to read event queue: {:?}", err),
++            }
+ 
+-        if !handle_event(event.user_data) {
+-            break 'events;
+-        }
++            if poll_child_exited(|| process.try_wait())
++                .unwrap_or_else(|err| panic!("terminal: failed to wait on child: {:?}", err))
++            {
++                break 'events;
++            }
+ 
+-        match process.try_wait() {
+-            Ok(status) => match status {
+-                Some(_code) => break 'events,
+-                None => (),
+-            },
+-            Err(err) => match err.kind() {
+-                ErrorKind::WouldBlock => (),
+-                _ => panic!("terminal: failed to wait on child: {:?}", err),
+-            },
++            sync_monotonic_timer(&mut timer, &mut timer_cadence, !console.input.is_empty());
+         }
+     }
+ 
+     let _ = process.kill();
+-    process.wait().expect("terminal: failed to wait on shell");
++    retry_eintr(|| process.wait()).expect("terminal: failed to wait on shell");
+ }
+ 
+ #[cfg(not(target_os = "redox"))]
+@@ -138,22 +184,16 @@ pub fn handle(console: &mut Console, master_fd: RawFd, process: &mut Child) {
+             }
+ 
+             if console_w != console.ransid.state.w || console_h != console.ransid.state.h {
+-                unsafe {
+-                    let size = libc::winsize {
+-                        ws_row: console.ransid.state.h as libc::c_ushort,
+-                        ws_col: console.ransid.state.w as libc::c_ushort,
+-                        ws_xpixel: 0,
+-                        ws_ypixel: 0,
+-                    };
+-                    if libc::ioctl(master_fd, libc::TIOCSWINSZ, &size as *const libc::winsize) < 0 {
+-                        panic!("ioctl: {:?}", io::Error::last_os_error());
+-                    }
+-                }
++                set_winsize(
++                    master_fd,
++                    console.ransid.state.h as u16,
++                    console.ransid.state.w as u16,
++                );
+             }
+         }
+ 
+         let mut packet = [0; 4096];
+-        match master.read(&mut packet) {
++        match retry_eintr(|| master.read(&mut packet)) {
+             Ok(0) => {
+                 break 'events;
+             }
+@@ -169,33 +209,23 @@ pub fn handle(console: &mut Console, master_fd: RawFd, process: &mut Child) {
+             },
+         }
+ 
+-        if !console.input.is_empty() {
+-            if let Err(err) = master.write(&console.input) {
+-                let term_stderr = io::stderr();
+-                let mut term_stderr = term_stderr.lock();
+-                let _ = writeln!(term_stderr, "terminal: failed to write stdin: {:?}", err);
+-                break 'events;
+-            }
+-            let _ = master.flush();
+-            console.input.clear();
++        if let Err(err) = drain_input_nonblocking(&mut master, &mut console.input) {
++            use std::io::Write;
++            let term_stderr = io::stderr();
++            let mut term_stderr = term_stderr.lock();
++            let _ = writeln!(term_stderr, "terminal: failed to write stdin: {:?}", err);
++            break 'events;
+         }
+ 
+-        match process.try_wait() {
+-            Ok(status) => match status {
+-                Some(_code) => {
+-                    break 'events;
+-                }
+-                None => (),
+-            },
+-            Err(err) => match err.kind() {
+-                ErrorKind::WouldBlock => (),
+-                _ => panic!("terminal: failed to wait on child: {:?}", err),
+-            },
++        if poll_child_exited(|| process.try_wait())
++            .unwrap_or_else(|err| panic!("terminal: failed to wait on child: {:?}", err))
++        {
++            break 'events;
+         }
+ 
+         thread::sleep(Duration::new(0, 10));
+     }
+ 
+     let _ = process.kill();
+-    process.wait().expect("terminal: failed to wait on shell");
++    retry_eintr(|| process.wait()).expect("terminal: failed to wait on shell");
+ }
+diff --git a/src/main.rs b/src/main.rs
+index a47a931f8..6063bffb3 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -17,6 +17,7 @@ use slave_stdio::slave_stdio;
+ mod before_exec;
+ mod config;
+ mod console;
++mod eintr;
+ mod getpty;
+ mod handle;
+ mod slave_stdio;

@@ -1,4 +1,4 @@
-# qubes-template-redox: Redox OS tester template for Qubes OS 4.3 (Drop 1)
+# qubes-template-redox: Redox OS desktop template for Qubes OS 4.3 (Drop 2)
 %define template_name redox
 %define dest /var/lib/qubes/vm-templates/%{template_name}
 %define __os_install_post %{nil}
@@ -6,8 +6,8 @@
 
 Name:           qubes-template-redox
 Version:        0.9.0
-Release:        1
-Summary:        Redox OS template for Qubes OS 4.3 (tester drop 1)
+Release:        2
+Summary:        Redox OS desktop template for Qubes OS 4.3 (Drop 2)
 License:        MIT
 URL:            https://github.com/Nio692001/qubes-redox-guest
 BuildArch:      noarch
@@ -18,9 +18,12 @@ Source3:        vm-whitelisted-appmenus.list
 Source4:        netvm-whitelisted-appmenus.list
 
 %description
-Redox OS desktop application qube template for Qubes OS 4.3 (Drop 1).
-Boots in Hardware-assisted Virtual Machine (HVM) mode with no Linux kernel,
-built-in Qubes agents, GUI agent, Orbital desktop terminal, xen-blkfront,
+Redox OS desktop application qube template for Qubes OS 4.3 (Drop 2).
+Supports dual-mode boot in Hardware-assisted Virtual Machine (HVM,
+default with embedded BIOS bootloader) or Paravirtualized Hardware (PVH,
+with qubes-kernel-redox-pvh / redox-pvh-2). Includes built-in Qubes
+agents, GUI agent with HVM display.qubes handoff and root-only 0600
+provider socket, Orbital desktop packages, orbterm-qubes, xen-blkfront,
 xen-netfront, and experimental Qubes USB import support.
 Not part of Qubes OS or Redox OS.
 
@@ -39,5 +42,11 @@ install -m 644 %{SOURCE1} %{SOURCE2} %{SOURCE3} %{SOURCE4} %{buildroot}%{dest}/
 %{dest}/netvm-whitelisted-appmenus.list
 
 %changelog
+* Thu Dec 17 2026 Qubes Redox Guest Maintainers <qubes-redox-guest@users.noreply.invalid> - 0.9.0-2
+- Bake upstream Orbital desktop packages (orbital, orbdata, orbterm, orbutils and dependencies) into the template image
+- Fix HVM display handoff in qubes-gui (register display.qubes as regular display, pre-bind 0600 provider socket before ready, gate wait on listener readiness, clarify console fallback wording)
+- Sync /etc/qubes-rpc/qubes.StartApp with updated qubes-startapp binary and remove test-only RPC
+- Fix orbterm-qubes EINTR handling, monotonic-timer silent child-exit detection, non-blocking PTY write backpressure, and PTY setup/resize retries
+
 * Wed Dec 16 2026 Qubes Redox Guest Maintainers <qubes-redox-guest@users.noreply.invalid> - 0.9.0-1
 - Initial Qubes OS 4.3 Redox OS template package (Drop 1)

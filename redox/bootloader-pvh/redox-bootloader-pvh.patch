@@ -1,0 +1,1142 @@
+diff --git a/asm/x86_64-xen-pvh/boot.S b/asm/x86_64-xen-pvh/boot.S
+new file mode 100644
+index 0000000..ae5a977
+--- /dev/null
++++ b/asm/x86_64-xen-pvh/boot.S
+@@ -0,0 +1,107 @@
++/* Xen PVH entry for the Redox bootloader.
++ *
++ * Xen enters pvh_start (XEN_ELFNOTE_PHYS32_ENTRY) in 32-bit protected mode,
++ * paging off, %ebx = physical address of struct hvm_start_info
++ * (docs/misc/pvh.pandoc). Identity-map the first 4 GiB with 2 MiB pages,
++ * enter long mode, call start_pvh(start_info).
++ */
++#define XEN_ELFNOTE_PHYS32_ENTRY 18
++
++    .section .note.Xen, "a", @note
++    .balign 4
++    .long 4
++    .long 4
++    .long XEN_ELFNOTE_PHYS32_ENTRY
++    .asciz "Xen"
++    .balign 4
++    .long pvh_start
++
++    .section .text.boot, "ax"
++    .code32
++    .global pvh_start
++pvh_start:
++    cli
++    cld
++    mov %ebx, %esi
++    mov $boot_stack_top, %esp
++    mov $boot_pdpt, %eax
++    or $3, %eax
++    mov %eax, boot_pml4
++    xor %ecx, %ecx
++1:  mov %ecx, %eax
++    shl $12, %eax
++    add $boot_pd, %eax
++    or $3, %eax
++    mov %eax, boot_pdpt(,%ecx,8)
++    inc %ecx
++    cmp $4, %ecx
++    jb 1b
++    xor %ecx, %ecx
++2:  mov %ecx, %eax
++    shl $21, %eax
++    or $0x83, %eax
++    mov %eax, boot_pd(,%ecx,8)
++    mov %ecx, %eax
++    shr $11, %eax
++    mov %eax, boot_pd+4(,%ecx,8)
++    inc %ecx
++    cmp $2048, %ecx
++    jb 2b
++    mov $boot_pml4, %eax
++    mov %eax, %cr3
++    mov %cr4, %eax
++    or $(1 << 9 | 1 << 7 | 1 << 5 | 1 << 4), %eax
++    mov %eax, %cr4
++    mov $0xC0000080, %ecx
++    rdmsr
++    or $(1 << 11 | 1 << 8), %eax
++    wrmsr
++    mov %cr0, %eax
++    or $(1 << 31 | 1 << 16 | 1), %eax
++    mov %eax, %cr0
++    lgdt gdt_ptr
++    ljmp $0x08, $long_entry
++
++    .code64
++long_entry:
++    mov $0x10, %ax
++    mov %ax, %ds
++    mov %ax, %es
++    mov %ax, %ss
++    mov %ax, %fs
++    mov %ax, %gs
++    mov $boot_stack_top, %rsp
++    mov %esi, %edi
++    call start_pvh
++3:  cli
++    hlt
++    jmp 3b
++
++/* jump_kernel(pml4, stack_top, entry, args): as the BIOS stage2 .inner64 */
++    .global jump_kernel
++jump_kernel:
++    mov %rdi, %cr3
++    mov %rsi, %rsp
++    mov %rcx, %rdi
++    call *%rdx
++4:  cli
++    hlt
++    jmp 4b
++
++    .section .data.boot, "aw"
++    .balign 16
++gdt:
++    .quad 0
++    .quad 0x00af9a000000ffff
++    .quad 0x00cf92000000ffff
++gdt_ptr:
++    .word gdt_ptr - gdt - 1
++    .long gdt
++
++    .section .bss.boot, "aw", @nobits
++    .balign 4096
++boot_pml4: .skip 4096
++boot_pdpt: .skip 4096
++boot_pd:   .skip 4096 * 4
++boot_stack: .skip 0x100000
++boot_stack_top:
+diff --git a/linkers/x86_64-xen-pvh.ld b/linkers/x86_64-xen-pvh.ld
+new file mode 100644
+index 0000000..eeb1afc
+--- /dev/null
++++ b/linkers/x86_64-xen-pvh.ld
+@@ -0,0 +1,24 @@
++ENTRY(pvh_start)
++OUTPUT_FORMAT(elf64-x86-64)
++
++SECTIONS {
++    . = 0x100000;
++    .text : {
++        KEEP(*(.text.boot))
++        *(.text*)
++    }
++    .note.Xen : { KEEP(*(.note.Xen)) }
++    .rodata ALIGN(4096) : { *(.rodata*) }
++    .data ALIGN(4096) : { *(.data*) }
++    .bss ALIGN(4096) : { *(.bss*) *(COMMON) }
++    . = ALIGN(4096);
++    __end = .;
++    /DISCARD/ : {
++        *(.comment*)
++        *(.eh_frame*)
++        *(.gcc_except_table*)
++        *(.note.GNU-stack)
++        *(.note.gnu*)
++        *(.rel.eh_frame*)
++    }
++}
+diff --git a/mk/x86_64-xen-pvh.mk b/mk/x86_64-xen-pvh.mk
+new file mode 100644
+index 0000000..0375bd2
+--- /dev/null
++++ b/mk/x86_64-xen-pvh.mk
+@@ -0,0 +1,26 @@
++# Xen PVH: the bootloader as a PVH kernel (an ELF with a XEN_ELFNOTE_PHYS32_ENTRY note).
++# For Qubes, it goes into a dom0 kernel directory as vmlinuz; it reads the Redox
++# kernel and initfs from the qube's own disk.
++export LD?=ld
++export CC?=gcc
++
++all: $(BUILD)/bootloader-pvh.elf
++
++$(BUILD)/libbootloader.a: $(SOURCE)/Cargo.toml $(SOURCE)/Cargo.lock $(shell find $(SOURCE)/src -type f)
++	mkdir -p "$(BUILD)"
++	env RUSTFLAGS="--cfg aes_force_soft -Zunstable-options" \
++	cargo rustc \
++		--manifest-path="$<" \
++		$(CARGO_ARGS) \
++		--lib \
++		-- \
++		--emit link="$@"
++
++$(BUILD)/boot-pvh.o: $(SOURCE)/asm/$(TARGET)/boot.S
++	mkdir -p "$(BUILD)"
++	$(CC) -m64 -c "$<" -o "$@"
++
++$(BUILD)/bootloader-pvh.elf: $(BUILD)/boot-pvh.o $(BUILD)/libbootloader.a $(SOURCE)/linkers/$(TARGET).ld
++	$(LD) -m elf_x86_64 --gc-sections -z max-page-size=0x1000 -T "$(SOURCE)/linkers/$(TARGET).ld" -o "$@" "$(BUILD)/boot-pvh.o" "$(BUILD)/libbootloader.a"
++	$(OBJCOPY) --only-keep-debug "$@" "$@.sym"
++	$(OBJCOPY) --strip-debug "$@"
+diff --git a/src/os/mod.rs b/src/os/mod.rs
+index df22102..882e1bb 100644
+--- a/src/os/mod.rs
++++ b/src/os/mod.rs
+@@ -10,6 +10,13 @@ pub use self::bios::*;
+ #[macro_use]
+ mod bios;
+ 
++#[cfg(all(target_arch = "x86_64", target_os = "none"))]
++pub use self::xen_pvh::*;
++
++#[cfg(all(target_arch = "x86_64", target_os = "none"))]
++#[macro_use]
++mod xen_pvh;
++
+ #[cfg(any(target_arch = "riscv64", target_os = "uefi"))]
+ #[allow(unused_imports)]
+ pub use self::uefi::*;
+diff --git a/src/os/xen_pvh/console.rs b/src/os/xen_pvh/console.rs
+new file mode 100644
+index 0000000..7beb004
+--- /dev/null
++++ b/src/os/xen_pvh/console.rs
+@@ -0,0 +1,116 @@
++//! The Xen PV console ring (xen/include/public/io/console.h), polled:
++//! in[1024], out[2048], in_cons, in_prod, out_cons, out_prod. Output is also
++//! copied to Xen's debug port 0xE9, which works before the ring is set up.
++use core::fmt;
++use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence};
++
++use super::xen;
++
++static RING: AtomicUsize = AtomicUsize::new(0);
++static PORT: AtomicU32 = AtomicU32::new(0);
++static COLUMN: AtomicUsize = AtomicUsize::new(0);
++
++const IN: usize = 0;
++const OUT: usize = 1024;
++const IN_CONS: usize = 3072;
++const IN_PROD: usize = 3076;
++const OUT_CONS: usize = 3080;
++const OUT_PROD: usize = 3084;
++
++fn get(ring: usize, off: usize) -> u32 {
++    unsafe { ((ring + off) as *const u32).read_volatile() }
++}
++fn set(ring: usize, off: usize, v: u32) {
++    unsafe { ((ring + off) as *mut u32).write_volatile(v) }
++}
++
++pub fn init() {
++    if let (Some(pfn), Some(port)) = (xen::hvm_param(17), xen::hvm_param(18)) {
++        if pfn != 0 {
++            PORT.store(port as u32, Ordering::Relaxed);
++            RING.store(pfn as usize * 4096, Ordering::Release);
++        }
++    }
++}
++
++fn putb(b: u8) {
++    unsafe { core::arch::asm!("out 0xe9, al", in("al") b, options(nomem, nostack, preserves_flags)) };
++    let ring = RING.load(Ordering::Acquire);
++    if ring == 0 {
++        return;
++    }
++    let start = xen::now_ms();
++    loop {
++        let cons = get(ring, OUT_CONS);
++        let prod = get(ring, OUT_PROD);
++        if prod.wrapping_sub(cons) < 2048 {
++            unsafe { ((ring + OUT + (prod % 2048) as usize) as *mut u8).write_volatile(b) };
++            fence(Ordering::Release);
++            set(ring, OUT_PROD, prod.wrapping_add(1));
++            return;
++        }
++        xen::evtchn_send(PORT.load(Ordering::Relaxed));
++        if xen::now_ms() - start > 1000 {
++            return; // nobody reads the console: drop
++        }
++        core::hint::spin_loop();
++    }
++}
++
++fn flush() {
++    if RING.load(Ordering::Acquire) != 0 {
++        xen::evtchn_send(PORT.load(Ordering::Relaxed));
++    }
++}
++
++pub fn column() -> usize {
++    COLUMN.load(Ordering::Relaxed)
++}
++
++/// Wait for one byte from dom0 (`xl console`).
++pub fn getc() -> u8 {
++    let ring = RING.load(Ordering::Acquire);
++    if ring == 0 {
++        loop {
++            unsafe { core::arch::asm!("cli; hlt") };
++        }
++    }
++    loop {
++        let cons = get(ring, IN_CONS);
++        if get(ring, IN_PROD) != cons {
++            fence(Ordering::Acquire);
++            let b = unsafe { ((ring + IN + (cons % 1024) as usize) as *const u8).read_volatile() };
++            fence(Ordering::Release);
++            set(ring, IN_CONS, cons.wrapping_add(1));
++            xen::evtchn_send(PORT.load(Ordering::Relaxed));
++            return b;
++        }
++        core::hint::spin_loop();
++    }
++}
++
++pub struct Writer;
++
++impl fmt::Write for Writer {
++    fn write_str(&mut self, s: &str) -> fmt::Result {
++        for &b in s.as_bytes() {
++            match b {
++                b'\n' => {
++                    putb(b'\r');
++                    putb(b'\n');
++                    COLUMN.store(0, Ordering::Relaxed);
++                }
++                b'\r' => {
++                    putb(b'\r');
++                    COLUMN.store(0, Ordering::Relaxed);
++                }
++                _ => {
++                    putb(b);
++                    COLUMN.fetch_add(1, Ordering::Relaxed);
++                }
++            }
++        }
++        flush();
++        Ok(())
++    }
++}
+diff --git a/src/os/xen_pvh/disk.rs b/src/os/xen_pvh/disk.rs
+new file mode 100644
+index 0000000..73e9834
+--- /dev/null
++++ b/src/os/xen_pvh/disk.rs
+@@ -0,0 +1,195 @@
++//! Xen blkfront for the bootloader, polled (xen/include/public/io/blkif.h).
++//!
++//! One shared ring page and one 4 KiB bounce page, both granted to the
++//! backend; one request at a time. The first disk (lowest vdev, xvda) is used.
++//! Dropping the disk disconnects it again (Closing, Closed, Initialising, as
++//! MiniOS does), so the backend returns to InitWait and the Redox
++//! xen-blkfrontd driver can connect after the kernel starts.
++use alloc::{format, string::String};
++use core::sync::atomic::{Ordering, fence};
++use redoxfs::{BLOCK_SIZE, Disk};
++use syscall::error::{EIO, ENODEV, Error, Result};
++
++use super::xen::{self, Xenstore};
++
++const RING_ENTRIES: u32 = 32;
++const ENTRY_SIZE: usize = 112;
++const RING_START: usize = 64;
++const RING_REF: u32 = 8;
++const DATA_REF: u32 = 9;
++
++pub struct DiskXen {
++    xs: Xenstore,
++    fe: String,
++    be: String,
++    be_id: u16,
++    vdev: u16,
++    ring: *mut u8,
++    data: *mut u8,
++    port: u32,
++    req_prod: u32,
++    rsp_cons: u32,
++    next_id: u64,
++    sectors: u64,
++}
++
++fn page() -> *mut u8 {
++    unsafe {
++        alloc::alloc::alloc_zeroed(alloc::alloc::Layout::from_size_align(4096, 4096).unwrap())
++    }
++}
++
++impl DiskXen {
++    pub fn open() -> Result<Self> {
++        let mut xs = Xenstore::new().ok_or(Error::new(ENODEV))?;
++        let mut ids = xs.directory("device/vbd");
++        ids.sort_by_key(|i| i.parse::<u32>().unwrap_or(u32::MAX));
++        let id = ids.first().cloned().ok_or_else(|| {
++            println!("xen-pvh: no PV disk offered");
++            Error::new(ENODEV)
++        })?;
++        let fe = format!("device/vbd/{id}");
++        let be = xs.read(&format!("{fe}/backend")).ok_or(Error::new(ENODEV))?;
++        let be_id: u16 = xs
++            .read(&format!("{fe}/backend-id"))
++            .and_then(|v| v.parse().ok())
++            .ok_or(Error::new(ENODEV))?;
++        let vdev: u16 = id.parse().map_err(|_| Error::new(ENODEV))?;
++        let bstate = xs.wait(&format!("{be}/state"), 10_000, |v| v == "2");
++        if bstate != "2" {
++            println!("xen-pvh: vbd {}: backend state {:?}, not 2 (InitWait)", id, bstate);
++            return Err(Error::new(EIO));
++        }
++
++        let ring = page();
++        let data = page();
++        assert!(!ring.is_null() && !data.is_null());
++        if !xen::grant(RING_REF, be_id, ring as u64 / 4096, false)
++            || !xen::grant(DATA_REF, be_id, data as u64 / 4096, false)
++        {
++            return Err(Error::new(EIO));
++        }
++        let port = xen::evtchn_alloc_unbound(be_id).ok_or(Error::new(EIO))?;
++        unsafe {
++            // SHARED_RING_INIT: indexes 0, events 1
++            (ring.add(4) as *mut u32).write_volatile(1);
++            (ring.add(12) as *mut u32).write_volatile(1);
++        }
++        let ok = xs.write(&format!("{fe}/ring-ref"), &format!("{RING_REF}"))
++            && xs.write(&format!("{fe}/event-channel"), &format!("{port}"))
++            && xs.write(&format!("{fe}/protocol"), "x86_64-abi")
++            && xs.write(&format!("{fe}/state"), "3");
++        if !ok {
++            return Err(Error::new(EIO));
++        }
++        let bstate = xs.wait(&format!("{be}/state"), 10_000, |v| v == "4");
++        if bstate != "4" {
++            println!("xen-pvh: vbd {}: backend state {:?}, not 4 (Connected)", id, bstate);
++            return Err(Error::new(EIO));
++        }
++        let sectors: u64 = xs
++            .read(&format!("{be}/sectors"))
++            .and_then(|v| v.parse().ok())
++            .unwrap_or(0);
++        xs.write(&format!("{fe}/state"), "4");
++        println!("xen-pvh: disk vbd {} connected, {} MiB", id, sectors / 2048);
++        Ok(Self {
++            xs, fe, be, be_id, vdev, ring, data, port,
++            req_prod: 0, rsp_cons: 0, next_id: 1, sectors,
++        })
++    }
++
++    fn entry(&self, idx: u32) -> *mut u8 {
++        unsafe { self.ring.add(RING_START + (idx % RING_ENTRIES) as usize * ENTRY_SIZE) }
++    }
++
++    /// One read or write of `len` bytes (up to 4096, whole sectors) at `sector`.
++    fn io(&mut self, write: bool, sector: u64, len: usize) -> Result<()> {
++        let nsect = len.div_ceil(512).max(1);
++        let id = self.next_id;
++        self.next_id += 1;
++        let e = self.entry(self.req_prod);
++        unsafe {
++            core::ptr::write_bytes(e, 0, ENTRY_SIZE);
++            e.write_volatile(if write { 1 } else { 0 });
++            e.add(1).write_volatile(1); // nr_segments
++            (e.add(2) as *mut u16).write_volatile(self.vdev);
++            (e.add(8) as *mut u64).write_volatile(id);
++            (e.add(16) as *mut u64).write_volatile(sector);
++            (e.add(24) as *mut u32).write_volatile(DATA_REF);
++            e.add(28).write_volatile(0);
++            e.add(29).write_volatile((nsect - 1) as u8);
++        }
++        fence(Ordering::Release);
++        self.req_prod = self.req_prod.wrapping_add(1);
++        unsafe { (self.ring as *mut u32).write_volatile(self.req_prod) };
++        fence(Ordering::SeqCst);
++        xen::evtchn_send(self.port);
++        let start = xen::now_ms();
++        while unsafe { (self.ring.add(8) as *const u32).read_volatile() } == self.rsp_cons {
++            if xen::now_ms() - start > 10_000 {
++                println!("xen-pvh: disk request timed out");
++                return Err(Error::new(EIO));
++            }
++            core::hint::spin_loop();
++        }
++        fence(Ordering::Acquire);
++        let r = self.entry(self.rsp_cons);
++        let (rid, status) =
++            unsafe { ((r as *const u64).read_volatile(), (r.add(10) as *const i16).read_volatile()) };
++        self.rsp_cons = self.rsp_cons.wrapping_add(1);
++        unsafe { (self.ring.add(12) as *mut u32).write_volatile(self.rsp_cons.wrapping_add(1)) };
++        if rid != id || status != 0 {
++            println!("xen-pvh: disk request {}: response {}, status {}", id, rid, status);
++            return Err(Error::new(EIO));
++        }
++        Ok(())
++    }
++}
++
++impl Disk for DiskXen {
++    unsafe fn read_at(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {
++        for (i, chunk) in buffer.chunks_mut(4096).enumerate() {
++            let sector = (block * BLOCK_SIZE) / 512 + i as u64 * 8;
++            self.io(false, sector, chunk.len())?;
++            unsafe { core::ptr::copy_nonoverlapping(self.data, chunk.as_mut_ptr(), chunk.len()) };
++        }
++        Ok(buffer.len())
++    }
++
++    unsafe fn write_at(&mut self, block: u64, buffer: &[u8]) -> Result<usize> {
++        for (i, chunk) in buffer.chunks(4096).enumerate() {
++            let sector = (block * BLOCK_SIZE) / 512 + i as u64 * 8;
++            unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), self.data, chunk.len()) };
++            self.io(true, sector, chunk.len())?;
++        }
++        Ok(buffer.len())
++    }
++
++    fn size(&mut self) -> Result<u64> {
++        Ok(self.sectors * 512)
++    }
++}
++
++impl Drop for DiskXen {
++    fn drop(&mut self) {
++        let (fe, be) = (self.fe.clone(), self.be.clone());
++        self.xs.write(&format!("{fe}/state"), "5");
++        self.xs.wait(&format!("{be}/state"), 5_000, |v| v == "5" || v == "6");
++        self.xs.write(&format!("{fe}/state"), "6");
++        self.xs.wait(&format!("{be}/state"), 5_000, |v| v == "6");
++        self.xs.write(&format!("{fe}/state"), "1");
++        let s = self.xs.wait(&format!("{be}/state"), 5_000, |v| v == "2");
++        // A backend that still maps the ring or the bounce page could reach
++        // memory the kernel is about to reuse: wait briefly, then refuse to boot.
++        let start = xen::now_ms();
++        while !(xen::end_grant(RING_REF) & xen::end_grant(DATA_REF)) {
++            if xen::now_ms() - start > 5_000 {
++                panic!("xen-pvh: the disk backend still maps a granted page; not starting the kernel");
++            }
++            core::hint::spin_loop();
++        }
++        xen::evtchn_close(self.port);
++        println!("xen-pvh: disk disconnected (backend {} state {})", self.be_id, s);
++    }
++}
+diff --git a/src/os/xen_pvh/macros.rs b/src/os/xen_pvh/macros.rs
+new file mode 100644
+index 0000000..8d766b5
+--- /dev/null
++++ b/src/os/xen_pvh/macros.rs
+@@ -0,0 +1,16 @@
++/// Print to the Xen PV console (and Xen's debug port 0xE9)
++#[macro_export]
++macro_rules! print {
++    ($($arg:tt)*) => ({
++        use core::fmt::Write;
++        let _ = write!($crate::os::console::Writer, $($arg)*);
++    });
++}
++
++/// Print with new line to console
++#[macro_export]
++macro_rules! println {
++    () => (print!("\n"));
++    ($fmt:expr_2021) => (print!(concat!($fmt, "\n")));
++    ($fmt:expr_2021, $($arg:tt)*) => (print!(concat!($fmt, "\n"), $($arg)*));
++}
+diff --git a/src/os/xen_pvh/mod.rs b/src/os/xen_pvh/mod.rs
+new file mode 100644
+index 0000000..c8c29be
+--- /dev/null
++++ b/src/os/xen_pvh/mod.rs
+@@ -0,0 +1,239 @@
++//! Xen PVH backend: the bootloader as a Xen PVH kernel.
++//!
++//! A PVH guest has no firmware. Xen loads this ELF and enters `pvh_start`
++//! (asm/x86_64-xen-pvh/boot.S) in 32-bit mode with paging off; the stub enters
++//! long mode with the first 4 GiB identity mapped and calls `start_pvh` with
++//! Xen's `hvm_start_info`. From there this backend gives `crate::main` what the
++//! BIOS and UEFI backends give it: memory, a disk (Xen blkfront, polled), text
++//! output and keys (the Xen PV console), and the ACPI RSDP. No interrupts are
++//! used. Before the kernel starts, the disk is disconnected again so the Redox
++//! xen-blkfrontd driver can connect to it.
++use alloc::alloc::{Layout, alloc_zeroed};
++use core::{ptr, slice};
++use linked_list_allocator::LockedHeap;
++
++use crate::logger::LOGGER;
++use crate::os::{Os, OsHwDesc, OsKey, OsMemoryEntry, OsMemoryKind, OsVideoMode};
++use crate::{KernelArgs, area_add};
++
++#[macro_use]
++mod macros;
++
++pub(crate) mod console;
++mod disk;
++mod panic;
++pub(crate) mod xen;
++
++pub use self::disk::DiskXen;
++
++#[global_allocator]
++static ALLOCATOR: LockedHeap = LockedHeap::empty();
++
++const PHYS_OFFSET: u64 = crate::arch::x64::PHYS_OFFSET;
++/// The stub only identity-maps the first 4 GiB.
++const MAPPED_LIMIT: u64 = 0x1_0000_0000;
++
++/// xen/include/public/arch-x86/hvm/start_info.h
++#[repr(C)]
++pub struct StartInfo {
++    magic: u32,
++    version: u32,
++    flags: u32,
++    nr_modules: u32,
++    modlist_paddr: u64,
++    cmdline_paddr: u64,
++    rsdp_paddr: u64,
++    memmap_paddr: u64,
++    memmap_entries: u32,
++    reserved: u32,
++}
++
++#[repr(C)]
++struct MemmapEntry {
++    addr: u64,
++    size: u64,
++    kind: u32,
++    reserved: u32,
++}
++
++pub struct OsXenPvh {
++    rsdp: u64,
++}
++
++pub struct NoModes;
++impl Iterator for NoModes {
++    type Item = OsVideoMode;
++    fn next(&mut self) -> Option<OsVideoMode> {
++        None
++    }
++}
++
++impl Os for OsXenPvh {
++    type D = DiskXen;
++    type V = NoModes;
++
++    fn name(&self) -> &str {
++        "x86_64/Xen PVH"
++    }
++
++    fn alloc_zeroed_page_aligned(&self, size: usize) -> *mut u8 {
++        assert!(size != 0);
++        let page_size = self.page_size();
++        let pages = size.div_ceil(page_size);
++        let ptr =
++            unsafe { alloc_zeroed(Layout::from_size_align(pages * page_size, page_size).unwrap()) };
++        assert!(!ptr.is_null());
++        ptr
++    }
++
++    fn page_size(&self) -> usize {
++        4096
++    }
++
++    fn filesystem(
++        &self,
++        password_opt: Option<&[u8]>,
++    ) -> syscall::Result<redoxfs::FileSystem<DiskXen>> {
++        let disk = DiskXen::open()?;
++        // As the BIOS backend: the RedoxFS partition of a Redox disk image starts at 2 MiB.
++        let block = 2 * crate::MIBI as u64 / redoxfs::BLOCK_SIZE;
++        redoxfs::FileSystem::open(disk, password_opt, Some(block), false)
++    }
++
++    fn hwdesc(&self) -> OsHwDesc {
++        if self.rsdp == 0 {
++            return OsHwDesc::NotFound;
++        }
++        unsafe {
++            let r = self.rsdp as *const u8;
++            let size = if ptr::read(r.add(15)) >= 2 {
++                ptr::read_unaligned(r.add(20) as *const u32) as usize
++            } else {
++                20
++            };
++            let page = self.alloc_zeroed_page_aligned(size);
++            ptr::copy(r, page, size);
++            OsHwDesc::Acpi(page as u64, size as u64)
++        }
++    }
++
++    fn video_outputs(&self) -> usize {
++        0
++    }
++    fn video_modes(&self, _output_i: usize) -> NoModes {
++        NoModes
++    }
++    fn set_video_mode(&self, _output_i: usize, _mode: &mut OsVideoMode) {}
++    fn best_resolution(&self, _output_i: usize) -> Option<(u32, u32)> {
++        None
++    }
++
++    fn get_key(&self) -> OsKey {
++        match console::getc() {
++            b'\r' | b'\n' => OsKey::Enter,
++            0x7f | 0x08 => OsKey::Backspace,
++            0x1b => {
++                // Arrow keys arrive as ESC [ A..D
++                if console::getc() == b'[' {
++                    match console::getc() {
++                        b'A' => OsKey::Up,
++                        b'B' => OsKey::Down,
++                        b'C' => OsKey::Right,
++                        b'D' => OsKey::Left,
++                        b'3' => {
++                            console::getc();
++                            OsKey::Delete
++                        }
++                        _ => OsKey::Other,
++                    }
++                } else {
++                    OsKey::Other
++                }
++            }
++            b if b.is_ascii() && !b.is_ascii_control() => OsKey::Char(b as char),
++            _ => OsKey::Other,
++        }
++    }
++
++    fn clear_text(&self) {
++        print!("\n");
++    }
++    fn get_text_position(&self) -> (usize, usize) {
++        (console::column(), 0)
++    }
++    fn set_text_position(&self, _x: usize, _y: usize) {}
++    fn set_text_highlight(&self, _highlight: bool) {}
++}
++
++unsafe extern "C" {
++    static __end: u8;
++    fn jump_kernel(pml4: usize, stack_top: u64, entry: u64, args: *const KernelArgs) -> !;
++}
++
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn start_pvh(si: *const StartInfo) -> ! {
++    unsafe {
++        xen::init();
++        console::init();
++        LOGGER.init();
++
++        let si = &*si;
++        if si.magic != 0x336e_c578 {
++            panic!("bad PVH start info magic {:#x}", { si.magic });
++        }
++        if si.version < 1 {
++            panic!("PVH start info version 0 has no memory map (Xen 4.11 or later needed)");
++        }
++
++        // Memory: every RAM range is free for the kernel; the heap is the RAM range
++        // this image ends in, from its end, limited to what the stub maps.
++        let image_start = 0x10_0000u64;
++        let image_end = (ptr::addr_of!(__end) as u64).next_multiple_of(4096);
++        let mut heap = None;
++        let map = slice::from_raw_parts(
++            si.memmap_paddr as *const MemmapEntry,
++            si.memmap_entries as usize,
++        );
++        for e in map {
++            let free = e.kind == 1;
++            area_add(OsMemoryEntry {
++                base: e.addr,
++                size: e.size,
++                kind: if free {
++                    OsMemoryKind::Free
++                } else {
++                    OsMemoryKind::Reserved
++                },
++            });
++            if free && e.addr <= image_end && e.addr + e.size > image_end {
++                let end = core::cmp::min(e.addr + e.size, MAPPED_LIMIT);
++                heap = Some((image_end, end - image_end));
++            }
++        }
++        // The kernel reads the memory map out of this image before it allocates.
++        area_add(OsMemoryEntry {
++            base: image_start,
++            size: image_end - image_start,
++            kind: OsMemoryKind::Reclaim,
++        });
++        let (heap_start, heap_size) = heap.expect("no RAM after the bootloader image for a heap");
++        ALLOCATOR
++            .lock()
++            .init(heap_start as *mut u8, heap_size as usize);
++
++        let os = OsXenPvh {
++            rsdp: si.rsdp_paddr,
++        };
++        // main() drops the filesystem, and with it the disk, before it returns:
++        // that disconnects the PV disk again.
++        let (page_phys, func, args) = crate::main(&os);
++
++        println!("Starting the kernel");
++        jump_kernel(
++            page_phys,
++            args.stack_base + args.stack_size + PHYS_OFFSET,
++            func,
++            &args,
++        );
++    }
++}
+diff --git a/src/os/xen_pvh/panic.rs b/src/os/xen_pvh/panic.rs
+new file mode 100644
+index 0000000..bfe295c
+--- /dev/null
++++ b/src/os/xen_pvh/panic.rs
+@@ -0,0 +1,12 @@
++use core::arch::asm;
++use core::panic::PanicInfo;
++
++#[panic_handler]
++pub fn rust_begin_unwind(info: &PanicInfo) -> ! {
++    unsafe {
++        println!("BOOTLOADER PANIC:\n{}", info);
++        loop {
++            asm!("cli; hlt");
++        }
++    }
++}
+diff --git a/src/os/xen_pvh/xen.rs b/src/os/xen_pvh/xen.rs
+new file mode 100644
+index 0000000..91fd344
+--- /dev/null
++++ b/src/os/xen_pvh/xen.rs
+@@ -0,0 +1,303 @@
++//! The few Xen interfaces the bootloader needs, all polled (no event channel
++//! upcalls, interrupts stay off): hypercalls, HVM params, grant table v1,
++//! event channels, and a xenstore client over the shared ring.
++use alloc::{string::String, vec::Vec};
++use core::arch::x86_64::{__cpuid, __cpuid_count, _rdtsc};
++use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
++
++const HYPERVISOR_MEMORY_OP: usize = 12;
++const HYPERVISOR_EVENT_CHANNEL_OP: usize = 32;
++const HYPERVISOR_HVM_OP: usize = 34;
++const DOMID_SELF: u16 = 0x7ff0;
++
++static AMD: AtomicBool = AtomicBool::new(false);
++static TSC_KHZ: AtomicU64 = AtomicU64::new(0);
++static GNTTAB: AtomicUsize = AtomicUsize::new(0);
++
++/// Where the grant table frame is mapped: a guest frame above the PVH RAM and
++/// below the ACPI tables (0xFC000000) and special pages, inside the stub's 4 GiB
++/// identity map. The kernel maps the grant table elsewhere later, which removes it.
++const GNTTAB_GPFN: u64 = 0xF0000;
++
++pub fn init() {
++    let v = __cpuid(0);
++    AMD.store(
++        [v.ebx, v.edx, v.ecx].map(u32::to_le_bytes) == [*b"Auth", *b"enti", *b"cAMD"],
++        Ordering::Relaxed,
++    );
++    let mut base = 0x4000_0000u32;
++    while base < 0x4001_0000 {
++        let r = __cpuid(base);
++        if [r.ebx, r.ecx, r.edx].map(u32::to_le_bytes) == [*b"XenV", *b"MMXe", *b"nVMM"] {
++            if r.eax >= base + 3 {
++                // Leaf base+3 subleaf 0: ECX = guest TSC frequency in kHz
++                TSC_KHZ.store(unsafe { __cpuid_count(base + 3, 0) }.ecx as u64, Ordering::Relaxed);
++            }
++            break;
++        }
++        base += 0x100;
++    }
++}
++
++/// Milliseconds from the TSC, for timeouts only.
++pub fn now_ms() -> u64 {
++    let khz = match TSC_KHZ.load(Ordering::Relaxed) {
++        0 => 2_000_000,
++        k => k,
++    };
++    (unsafe { _rdtsc() }) / khz
++}
++
++pub unsafe fn hypercall3(op: usize, a1: usize, a2: usize, a3: usize) -> isize {
++    let ret: isize;
++    unsafe {
++        if AMD.load(Ordering::Relaxed) {
++            core::arch::asm!("vmmcall", inlateout("rax") op as isize => ret,
++                in("rdi") a1, in("rsi") a2, in("rdx") a3, options(nostack));
++        } else {
++            core::arch::asm!("vmcall", inlateout("rax") op as isize => ret,
++                in("rdi") a1, in("rsi") a2, in("rdx") a3, options(nostack));
++        }
++    }
++    ret
++}
++
++#[repr(C)]
++struct HvmParam {
++    domid: u16,
++    pad: u16,
++    index: u32,
++    value: u64,
++}
++
++pub fn hvm_param(index: u32) -> Option<u64> {
++    let mut p = HvmParam { domid: DOMID_SELF, pad: 0, index, value: 0 };
++    // HVMOP_get_param = 1
++    let r = unsafe { hypercall3(HYPERVISOR_HVM_OP, 1, &mut p as *mut _ as usize, 0) };
++    (r == 0).then_some(p.value)
++}
++
++pub fn evtchn_send(port: u32) {
++    if port == 0 {
++        return;
++    }
++    let mut p = port;
++    // EVTCHNOP_send = 4
++    unsafe { hypercall3(HYPERVISOR_EVENT_CHANNEL_OP, 4, &mut p as *mut _ as usize, 0) };
++}
++
++pub fn evtchn_alloc_unbound(remote: u16) -> Option<u32> {
++    #[repr(C)]
++    struct AllocUnbound {
++        dom: u16,
++        remote_dom: u16,
++        port: u32,
++    }
++    let mut a = AllocUnbound { dom: DOMID_SELF, remote_dom: remote, port: 0 };
++    // EVTCHNOP_alloc_unbound = 6
++    let r = unsafe { hypercall3(HYPERVISOR_EVENT_CHANNEL_OP, 6, &mut a as *mut _ as usize, 0) };
++    (r == 0).then_some(a.port)
++}
++
++pub fn evtchn_close(port: u32) {
++    let mut p = port;
++    // EVTCHNOP_close = 3
++    unsafe { hypercall3(HYPERVISOR_EVENT_CHANNEL_OP, 3, &mut p as *mut _ as usize, 0) };
++}
++
++/// Map grant table frame 0 (XENMEM_add_to_physmap, XENMAPSPACE_grant_table).
++fn gnttab() -> Option<usize> {
++    let g = GNTTAB.load(Ordering::Acquire);
++    if g != 0 {
++        return Some(g);
++    }
++    #[repr(C)]
++    struct AddToPhysmap {
++        domid: u16,
++        size: u16,
++        space: u32,
++        idx: u64,
++        gpfn: u64,
++    }
++    let mut a = AddToPhysmap { domid: DOMID_SELF, size: 0, space: 1, idx: 0, gpfn: GNTTAB_GPFN };
++    // XENMEM_add_to_physmap = 7
++    let r = unsafe { hypercall3(HYPERVISOR_MEMORY_OP, 7, &mut a as *mut _ as usize, 0) };
++    if r != 0 {
++        log::error!("xen: mapping the grant table failed: {}", r);
++        return None;
++    }
++    let addr = (GNTTAB_GPFN * 4096) as usize;
++    GNTTAB.store(addr, Ordering::Release);
++    Some(addr)
++}
++
++/// Grant `domid` access to our page `frame` under reference `gref` (grant table v1).
++pub fn grant(gref: u32, domid: u16, frame: u64, readonly: bool) -> bool {
++    let Some(g) = gnttab() else { return false };
++    let e = g + gref as usize * 8;
++    unsafe {
++        ((e + 2) as *mut u16).write_volatile(domid);
++        ((e + 4) as *mut u32).write_volatile(frame as u32);
++        fence(Ordering::Release);
++        // GTF_permit_access = 1, GTF_readonly = 4
++        (e as *mut u16).write_volatile(if readonly { 1 | 4 } else { 1 });
++    }
++    true
++}
++
++pub fn end_grant(gref: u32) -> bool {
++    // As Linux's gnttab_end_foreign_access_ref (v1): clear the flags only while
++    // the peer has the page neither mapped nor in a copy (GTF_reading 8,
++    // GTF_writing 16); report a grant still in use so its page is not reused.
++    let Some(g) = gnttab() else { return true };
++    let e = g + gref as usize * 8;
++    let flags = unsafe { &*(e as *const core::sync::atomic::AtomicU16) };
++    let mut f = flags.load(Ordering::Acquire);
++    loop {
++        if f & (8 | 16) != 0 {
++            return false;
++        }
++        match flags.compare_exchange(f, 0, Ordering::AcqRel, Ordering::Acquire) {
++            Ok(_) => break,
++            Err(cur) => f = cur,
++        }
++    }
++    unsafe {
++        ((e + 2) as *mut u16).write_volatile(0);
++        ((e + 4) as *mut u32).write_volatile(0);
++    }
++    true
++}
++
++/// Xenstore over the shared ring (xen/include/public/io/xs_wire.h).
++pub struct Xenstore {
++    ring: usize,
++    port: u32,
++    next_id: u32,
++}
++
++const XS_DIRECTORY: u32 = 1;
++const XS_READ: u32 = 2;
++const XS_WRITE: u32 = 11;
++const XS_ERROR: u32 = 16;
++const XS_WATCH_EVENT: u32 = 15;
++
++impl Xenstore {
++    pub fn new() -> Option<Self> {
++        let pfn = hvm_param(1)?;
++        let port = hvm_param(2)? as u32;
++        (pfn != 0).then_some(Self { ring: pfn as usize * 4096, port, next_id: 0x4000_0000 })
++    }
++    fn get(&self, off: usize) -> u32 {
++        unsafe { ((self.ring + off) as *const u32).read_volatile() }
++    }
++    fn set(&self, off: usize, v: u32) {
++        unsafe { ((self.ring + off) as *mut u32).write_volatile(v) }
++    }
++    fn put(&mut self, data: &[u8]) -> Option<()> {
++        let start = now_ms();
++        let mut i = 0;
++        while i < data.len() {
++            let cons = self.get(2048);
++            let mut prod = self.get(2052);
++            while i < data.len() && prod.wrapping_sub(cons) < 1024 {
++                unsafe { ((self.ring + (prod % 1024) as usize) as *mut u8).write_volatile(data[i]) };
++                prod = prod.wrapping_add(1);
++                i += 1;
++            }
++            fence(Ordering::Release);
++            self.set(2052, prod);
++            evtchn_send(self.port);
++            if now_ms() - start > 5000 {
++                return None;
++            }
++        }
++        Some(())
++    }
++    fn take(&mut self, len: usize) -> Option<Vec<u8>> {
++        let start = now_ms();
++        let mut out = Vec::with_capacity(len);
++        while out.len() < len {
++            let mut cons = self.get(2056);
++            let prod = self.get(2060);
++            if cons == prod {
++                if now_ms() - start > 5000 {
++                    return None;
++                }
++                core::hint::spin_loop();
++                continue;
++            }
++            fence(Ordering::Acquire);
++            while cons != prod && out.len() < len {
++                out.push(unsafe { ((self.ring + 1024 + (cons % 1024) as usize) as *const u8).read_volatile() });
++                cons = cons.wrapping_add(1);
++            }
++            fence(Ordering::Release);
++            self.set(2056, cons);
++            evtchn_send(self.port);
++        }
++        Some(out)
++    }
++    fn request(&mut self, ty: u32, payload: &[u8]) -> Option<Result<Vec<u8>, String>> {
++        let id = self.next_id;
++        self.next_id = self.next_id.wrapping_add(1);
++        let mut msg = Vec::with_capacity(16 + payload.len());
++        for v in [ty, id, 0, payload.len() as u32] {
++            msg.extend_from_slice(&v.to_le_bytes());
++        }
++        msg.extend_from_slice(payload);
++        self.put(&msg)?;
++        loop {
++            let h = self.take(16)?;
++            let w = |i: usize| u32::from_le_bytes(h[i * 4..i * 4 + 4].try_into().unwrap());
++            // XENSTORE_PAYLOAD_MAX, as Linux's xenbus: never reserve what the peer claims
++            if w(3) as usize > 4096 {
++                log::error!("xenstore: reply of {} bytes refused", w(3));
++                return None;
++            }
++            let body = self.take(w(3) as usize)?;
++            if w(0) == XS_WATCH_EVENT || w(1) != id {
++                continue;
++            }
++            if w(0) == XS_ERROR {
++                return Some(Err(String::from_utf8_lossy(&body).trim_end_matches('\0').into()));
++            }
++            return Some(Ok(body));
++        }
++    }
++    pub fn read(&mut self, path: &str) -> Option<String> {
++        let mut p = Vec::from(path.as_bytes());
++        p.push(0);
++        let b = self.request(XS_READ, &p)?.ok()?;
++        Some(String::from_utf8_lossy(&b).trim_end_matches('\0').into())
++    }
++    pub fn write(&mut self, path: &str, value: &str) -> bool {
++        let mut p = Vec::from(path.as_bytes());
++        p.push(0);
++        p.extend_from_slice(value.as_bytes());
++        matches!(self.request(XS_WRITE, &p), Some(Ok(_)))
++    }
++    pub fn directory(&mut self, path: &str) -> Vec<String> {
++        let mut p = Vec::from(path.as_bytes());
++        p.push(0);
++        match self.request(XS_DIRECTORY, &p) {
++            Some(Ok(b)) => b
++                .split(|&c| c == 0)
++                .filter(|s| !s.is_empty())
++                .map(|s| String::from_utf8_lossy(s).into())
++                .collect(),
++            _ => Vec::new(),
++        }
++    }
++    /// Wait up to `ms` for `path` to satisfy `ok`; returns the last value read.
++    pub fn wait(&mut self, path: &str, ms: u64, ok: impl Fn(&str) -> bool) -> String {
++        let start = now_ms();
++        loop {
++            let v = self.read(path).unwrap_or_default();
++            if ok(&v) || now_ms() - start > ms {
++                return v;
++            }
++            core::hint::spin_loop();
++        }
++    }
++}
+diff --git a/targets/x86_64-xen-pvh.json b/targets/x86_64-xen-pvh.json
+new file mode 100644
+index 0000000..c1e9c12
+--- /dev/null
++++ b/targets/x86_64-xen-pvh.json
+@@ -0,0 +1,26 @@
++{
++    "llvm-target": "x86_64-unknown-none",
++    "target-endian": "little",
++    "target-pointer-width": 64,
++    "target-c-int-width": 32,
++    "data-layout": "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
++    "arch": "x86_64",
++    "os": "none",
++    "env": "",
++    "vendor": "unknown",
++    "linker-flavor": "gnu-lld",
++    "panic-strategy": "abort",
++    "features": "-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2,+soft-float",
++    "rustc-abi": "x86-softfloat",
++    "dynamic-linking": false,
++    "executables": false,
++    "relocation-model": "static",
++    "code-model": "small",
++    "disable-redzone": true,
++    "frame-pointer": "always",
++    "exe-suffix": "",
++    "has-rpath": false,
++    "no-default-libraries": true,
++    "position-independent-executables": false,
++    "tls-model": "global-dynamic"
++}

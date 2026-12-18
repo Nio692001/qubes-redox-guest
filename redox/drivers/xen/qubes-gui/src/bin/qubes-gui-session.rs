@@ -1,5 +1,5 @@
 //! qubes-gui-session: start the Redox desktop in the qube's Qubes window, logged in as
-//! `user`, as a Linux qube's GUI session starts without a login (Qubes GUI).
+//! `user`, as a Linux qube's GUI session starts without a login (stage 14b).
 //!
 //! At boot (no arguments): if Orbital is installed, run `orbital qubes-gui-session --user`
 //! on its own virtual terminal; without Orbital, do nothing (the text console stays).
@@ -9,9 +9,8 @@
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
-const ORBITAL: &str = "/usr/bin/orbital";
-/// Orbital built with Qubes mode (Orbital Qubes mode): each window its own Qubes window.
-const ORBITAL_QUBES: &str = "/usr/bin/orbital-qubes";
+use qubes_gui::{detect_desktop_mode, DesktopMode, ORBITAL_BIN, ORBITAL_QUBES_BIN};
+
 const LAUNCHER: &str = "/usr/bin/launcher";
 const USER: &str = "user";
 
@@ -52,20 +51,28 @@ fn main() {
         eprintln!("qubes-gui-session: cannot run {LAUNCHER}: {e}");
         std::process::exit(1);
     }
-    if !std::path::Path::new(ORBITAL).exists() {
-        println!("qubes-gui-session: Orbital is not installed (qubes-pkg install orbital orbdata orbterm orbutils); text console only");
-        return;
-    }
-    let mut cmd = if std::path::Path::new(ORBITAL_QUBES).exists() {
-        println!("qubes-gui-session: starting Orbital in Qubes mode (a Qubes window per window)");
-        let mut c = Command::new(ORBITAL_QUBES);
-        c.env("ORBITAL_QUBES", "1");
-        c
-    } else {
-        println!("qubes-gui-session: starting Orbital, logged in as {USER}");
-        Command::new(ORBITAL)
+    let (bin, mut cmd) = match detect_desktop_mode() {
+        DesktopMode::ConsoleOnly => {
+            let reason = qubes_gui::console_only_reason().unwrap_or(
+                "Orbital desktop assets are not installed (qubes-pkg install orbital orbdata orbterm orbutils)",
+            );
+            println!("qubes-gui-session: {reason}; text console only");
+            return;
+        }
+        DesktopMode::OrbitalQubes => {
+            println!(
+                "qubes-gui-session: starting Orbital in Qubes mode (a Qubes window per window)"
+            );
+            let mut c = Command::new(ORBITAL_QUBES_BIN);
+            c.env("ORBITAL_QUBES", "1");
+            (ORBITAL_QUBES_BIN, c)
+        }
+        DesktopMode::OrbitalDesktop => {
+            println!("qubes-gui-session: starting Orbital, logged in as {USER}");
+            (ORBITAL_BIN, Command::new(ORBITAL_BIN))
+        }
     };
     let e = cmd.arg(&me).arg("--user").env("VT", "3").exec();
-    eprintln!("qubes-gui-session: cannot run {ORBITAL}: {e}");
+    eprintln!("qubes-gui-session: cannot run {bin}: {e}");
     std::process::exit(1);
 }

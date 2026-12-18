@@ -1,52 +1,54 @@
-# Redox OS guest template for Qubes OS 4.3 (Tester Drop 1, `0.9.0-1`)
+# Redox OS guest templates and modular packages for Qubes OS 4.3 (Drop 2, `0.9.0-2`)
 
 Status: **early experimental release, Qubes OS 4.3 only.** Not for daily use or production workloads yet.
 
-This repository holds the guest sources, patches, RPM build recipe, dom0 repository configuration, and documentation for the **Redox OS Desktop Application Qube (AppVM) template** (`qubes-template-redox`, `0.9.0-1`) for Qubes OS 4.3. It ships intentionally early as a first-preview template package **without waiting for multi-run hardware soak testing**, reflecting Redox OS's earlier maturity compared to the BSD templates. It ships as a single Hardware-assisted Virtual Machine (HVM) template package with built-in Qubes agents, Orbital GUI integration, Xen paravirtual disk and network frontends, audio virtualization, time sync, memory balancing, and experimental Qubes USB import support. No dom0 code changes are required beyond adding the signed template repository.
+This repository holds the guest sources, patches, RPM build recipes, dom0 repository configuration, and documentation for **Redox OS on Qubes OS 4.3 (Drop 2, tag `redox-drop2`)**, aligned with the unified two-track layout used by the BSD guests:
+
+1. **Track 1 — Premade signed templates (`HVM` default + optional `PVH`) and `dom0` `PVH` kernel shim:**
+   1a. **Desktop template (`qubes-template-redox-0.9.0-2.noarch.rpm`, template `redox`):** full Orbital desktop (`orbital`, `orbdata`, `orbterm`, `orbutils` + X/XML libraries), `orbital-qubes`, `orbterm-qubes`, `qubes-gui` HVM `display.qubes` handoff + pre-bound `0600` provider socket, Xen paravirtual disk/network/balloon/console/control frontends, `qrexec`, `qubesdb`, `qfile`, audio, time sync, and experimental Qubes USB import.
+   1b. **Minimal base template (`qubes-template-redox-minimal-0.9.0-2.noarch.rpm`, template `redox-minimal`):** compact command-line base with the exact same Xen/Qubes agents, `qrexec`, `qubes-gui` console handoff, `orbterm-qubes`, and `qubes-pkg`, without the `38 MiB` Orbital package overlay.
+   1c. **Optional `PVH` `dom0` kernel shim (`qubes-kernel-redox-pvh-29bc072-1.noarch.rpm` / `redox-pvh-2`):** Redox Paravirtualized Hardware (`PVH`) bootloader (`29bc072`) so any `redox` or `redox-minimal` template/AppVM can switch cleanly between Hardware-assisted Virtual Machine (`HVM`, default) and `PVH` (zero QEMU stubdomain) without changing the root disk.
+2. **Track 2 — Modular overlay bundle and advanced self-deployment (`redox-qubes-packages-0.9.0-2.tar.gz` + [docs/REDOX-GUIDE.md](docs/REDOX-GUIDE.md)):**
+   2a. One OpenPGP-signed bundle containing five checksummed archives (`qubes-redox-kernel`, `qubes-redox-agents`, `qubes-redox-gui`, `qubes-redox-usb`, and `redox-pvh-loader`) with `install-overlay.sh`, plus full from-source patch rebuild instructions.
 
 ## Quick links
 
-1. Install steps (dom0): [docs/INSTALL-REDOX.md](docs/INSTALL-REDOX.md)
-2. Tester walkthrough and checks: [docs/TESTER-GUIDE-REDOX.md](docs/TESTER-GUIDE-REDOX.md)
-3. Feature parity vs. a Linux qube: [docs/PARITY-REDOX.md](docs/PARITY-REDOX.md)
-4. Provenance, licensing, and AI-authorship disclosure: [docs/PROVENANCE-REDOX.md](docs/PROVENANCE-REDOX.md)
-5. Drop 1 RC1 build artifacts and gate status: [docs/RELEASE-NOTES-DROP1.md](docs/RELEASE-NOTES-DROP1.md)
-6. Draft announcement for the Qubes forum: [docs/FORUM-POST-DROP1.md](docs/FORUM-POST-DROP1.md)
-7. Release signing keys and fingerprints: [docs/keys.md](docs/keys.md)
-8. Domain zero (`dom0`) repository definition and public key: [dom0/qubes-redox-guest.repo](dom0/qubes-redox-guest.repo), [dom0/RPM-GPG-KEY-qubes-redox-guest](dom0/RPM-GPG-KEY-qubes-redox-guest)
-9. Security vulnerability reporting: [SECURITY.md](SECURITY.md)
-10. Contributing and upstream policy: [CONTRIBUTING.md](CONTRIBUTING.md)
-11. Template RPM build recipe: [rpm/](rpm/)
-12. Scrubbed Xen/Qubes drivers and patches: [redox/drivers/xen/](redox/drivers/xen/), [redox/kernel/redox-xen-hvm.patch](redox/kernel/redox-xen-hvm.patch), [redox/usb/redox-usb-group-a.patch](redox/usb/redox-usb-group-a.patch)
-13. MIT license: [LICENSE](LICENSE)
-14. Publication hygiene scan report: [SCAN-REPORT-REDOX.md](SCAN-REPORT-REDOX.md)
+1. Install & upgrade steps (`dom0`, `HVM` + `PVH`): [docs/INSTALL-REDOX.md](docs/INSTALL-REDOX.md)
+2. Track 2 from-source & modular deployment guide: [docs/REDOX-GUIDE.md](docs/REDOX-GUIDE.md)
+3. Tester walkthrough and checks: [docs/TESTER-GUIDE-REDOX.md](docs/TESTER-GUIDE-REDOX.md)
+4. Feature parity vs. a Linux qube: [docs/PARITY-REDOX.md](docs/PARITY-REDOX.md)
+5. Provenance, licensing, and AI-authorship disclosure: [docs/PROVENANCE-REDOX.md](docs/PROVENANCE-REDOX.md)
+6. Drop 2 (`0.9.0-2`) release notes: [docs/RELEASE-NOTES-DROP2.md](docs/RELEASE-NOTES-DROP2.md)
+7. Drop 1 (`0.9.0-1`) release notes: [docs/RELEASE-NOTES-DROP1.md](docs/RELEASE-NOTES-DROP1.md)
+8. Community tester follow-up note: [docs/FORUM-REPLY-DROP2.md](docs/FORUM-REPLY-DROP2.md)
+9. Drop 2 forum announcement draft: [docs/FORUM-POST-DROP2.md](docs/FORUM-POST-DROP2.md)
+10. Release signing keys and fingerprints: [docs/keys.md](docs/keys.md)
+11. `dom0` repository definition and public key: [dom0/qubes-redox-guest.repo](dom0/qubes-redox-guest.repo), [dom0/RPM-GPG-KEY-qubes-redox-guest](dom0/RPM-GPG-KEY-qubes-redox-guest)
+12. Security vulnerability reporting: [SECURITY.md](SECURITY.md)
+13. Contributing and upstream policy: [CONTRIBUTING.md](CONTRIBUTING.md)
+14. RPM specs and build scripts: [rpm/](rpm/)
+15. Scrubbed Xen/Qubes drivers, patches, and Track 2 installer: [redox/drivers/xen/](redox/drivers/xen/), [redox/kernel/](redox/kernel/), [redox/usb/](redox/usb/), [redox/orbterm/](redox/orbterm/), [redox/bootloader-pvh/](redox/bootloader-pvh/), [redox/packages/](redox/packages/)
+16. MIT license: [LICENSE](LICENSE)
+17. Publication hygiene scan report: [SCAN-REPORT-REDOX.md](SCAN-REPORT-REDOX.md)
 
-## What is in Drop 1 (`0.9.0-1`)
+## Source revisions in Drop 2 (`0.9.0-2`)
 
 | Component | Version / revision | Notes |
 |---|---|---|
-| Base userland & Xen/Qubes drivers | `4e6caaca` (`4e6caaca46e268cc4e8162e18dcbb2d99b16b5c4`) | Includes Group A xHCI, USB hub/HID/storage, and Qubes USB import fixes |
-| Redox kernel (Xen HVM support) | `80e18e9f` (`80e18e9f36bd3bb08a61f1e4e4f32e07c24dce68`) | Xen grant tables, event channels, unmap notify, IRQ/APIC updates |
-| Bootloader (HVM BIOS) | `f586775` (`7776bdcc`) | Self-contained inside template root image (`kernel=''` in dom0) |
-| Virtualization mode | HVM (`virt_mode=hvm`) | Template recipe: `qubes-template-redox-0.9.0-1.noarch.rpm` |
-| Desktop environment | Orbital (`orbital-qubes`, `orbterm-qubes`) | Menu entry `redox-orbterm.desktop`, clipboard, 6 keyboard layouts |
+| Base userland, Xen/Qubes agents, `qubes-gui`, USB Group A | `f8ce40b5` (`f8ce40b5a67f918d25cc39bef5c46a514a5c6093`) | Includes Group A USB/xHCI hardening plus `qubes-gui` HVM `display.qubes` handoff (`early = false`), pre-bound `0600` provider socket, and `/etc/qubes-rpc/qubes.StartApp` sync |
+| Redox kernel (Xen HVM/PVH support) | `80e18e9f` (`80e18e9f36bd3bb08a61f1e4e4f32e07c24dce68`) | Xen grant tables, event channels, unmap notify, IRQ/APIC updates |
+| Qubes terminal (`orbterm-qubes`) | `e31ecbc4` (`e31ecbc4cdf8e69aced3044b7ba295776da7bd9f`) | Qubes clipboard/job-control plus `EINTR`, monotonic-timer child polling, non-blocking PTY write backpressure, and PTY setup/resize fixes |
+| HVM BIOS bootloader | `f586775` (`7776bdcc`) | Embedded inside both template root images (`kernel=''` in `dom0`) |
+| PVH `dom0` bootloader shim (`redox-pvh-2`) | `29bc072` (`1f4e44fb`) | Optional standalone `dom0` kernel RPM `qubes-kernel-redox-pvh-29bc072-1.noarch.rpm` and Track 2 `redox-pvh-loader-29bc072.tar` (`vmlinuz` `221,112` B + `initramfs` `4,096` zero bytes) |
+| Templates | `0.9.0-2` | `qubes-template-redox-0.9.0-2.noarch.rpm` (desktop with Orbital) and `qubes-template-redox-minimal-0.9.0-2.noarch.rpm` (minimal base) |
 
 ## Honest scope and limitations
 
-Redox OS is a microkernel operating system written in Rust with a small native userland. Treat Drop 1 as an interactive OS/Xen parity preview rather than a drop-in Linux desktop:
+Redox OS is a microkernel operating system written in Rust with a small native userland. Treat Drop 2 as an interactive OS/Xen parity preview rather than a drop-in Linux desktop:
 
-1. **Desktop AppVM role only:** Not intended for `sys-net`, `sys-firewall`, or PCI passthrough (`sys-usb`).
-2. **HVM only in Drop 1:** PVH boot needs a dom0 boot shim that is not part of this drop.
-3. **Small app & shell userland:** Ships Orbital + `orbterm-qubes` and core Redox utilities, not a browser or office suite. Default shell is `ion` (`/usr/bin/bash` is also included); `sed`, `awk`, `python3`, and `perl` are absent.
-4. **Experimental USB & early preview scope:** `qvm-usb` mass storage and HID work experimentally (Group A hardening included; community testing on real USB devices is welcome). Drop 1 does not wait for multi-run hardware soak runs before initial community testing. No FAT filesystem driver is present for USB flash drives. An intermittent `ls /scheme` hang (~1 in 150 calls) remains open.
-
-## Source snapshot in `redox/`
-
-| Path | Contents |
-|---|---|
-| `redox/drivers/xen/` | Scrubbed production sources for the 14 Xen frontend and Qubes guest agent crates (`xenbusd`, `xen-blkfrontd`, `xen-netfrontd`, `xen-consoled`, `xen-control`, `xen-balloon`, `xen-vchan`, `qrexec-agent`, `qfile`, `qubesdb-agent`, `qubes-gui`, `qubes-audio`, `qubes-usb`, `qubes-private`) |
-| `redox/kernel/` | Unified Xen HVM kernel diff (`redox-xen-hvm.patch`, base `73e92b4a7` -> target `80e18e9f3`) and apply instructions |
-| `redox/usb/` | Unified USB / xHCI / hub / HID / storage Group A patch (`redox-usb-group-a.patch`, base `8ad1aefd3` -> target `4e6caaca`) and apply instructions |
+1. **AppVM role only:** Not intended for `sys-net`, `sys-firewall`, or PCI passthrough (`sys-usb`).
+2. **Small app & shell userland:** `redox` ships Orbital + `orbterm-qubes` + core utilities, not a web browser or office suite. Default shell is `ion` (`/usr/bin/bash` is also included); `sed`, `awk`, `python3`, and `perl` are absent, and Redox `grep` lacks `-a`, `-E`, and `-e`.
+3. **Experimental USB & early preview scope:** `qvm-usb` mass storage and HID include Group A concurrency/spec hardening, and community hardware testing is welcome. No FAT filesystem driver is present for USB flash drives. Sustained bulk network throughput lags a Linux qube, and an intermittent `ls /scheme` hang (~1 in 150 calls) remains open.
 
 ## Provenance and disclaimer
 

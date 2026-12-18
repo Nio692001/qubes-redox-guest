@@ -1,4 +1,4 @@
-//! qubes-gui: the Redox desktop in a Qubes window (Qubes GUI).
+//! qubes-gui: the Redox desktop in a Qubes window (stage 14b).
 //!
 //! A display driver, like vesad, whose screen is memory granted to dom0, and a Qubes GUI
 //! agent on vchan port 6000 (protocol 1.7, as qubes-gui-agent-linux speaks it). Orbital and
@@ -347,7 +347,7 @@ fn scancode(xkey: u32) -> u8 {
 // --- Stage 14c: a window provider (Orbital in Qubes mode) on a Unix socket. While one is
 // connected, its windows are the qube's Qubes windows and the whole-screen window is hidden.
 
-const SOCKET: &str = "/var/run/qubes/qubes-gui";
+const SOCKET: &str = qubes_gui::PROVIDER_SOCKET;
 /// Provider window ids are shifted by this on the vchan, clear of the screen window (1).
 const PROVIDER_BASE: u32 = 0x100;
 const MSG_DESTROY: u32 = 131;
@@ -356,7 +356,7 @@ const MSG_CLIPBOARD_DATA: u32 = 140;
 const MSG_UNMAP: u32 = 133;
 /// Agent -> provider: qubes-guid (re)connected, send every window again.
 const MSG_RESEND: u32 = 1000;
-/// Largest message body from a provider, as from qubes-guid.
+/// Largest message body from a provider, as from qubes-guid (rx-12 G1).
 const MAX_BODY: usize = 1 << 20;
 
 enum Provider {
@@ -368,21 +368,12 @@ enum Provider {
 /// The connected provider, for writing to it.
 type ProviderOut = Arc<Mutex<Option<std::os::unix::net::UnixStream>>>;
 
-fn provider_listener(out: ProviderOut, tx: std::sync::mpsc::Sender<Provider>, waker: Waker) {
-    let _ = std::fs::remove_file(SOCKET);
-    let listener = match std::os::unix::net::UnixListener::bind(SOCKET) {
-        Ok(l) => l,
-        Err(e) => {
-            log::error!("qubes-gui: cannot listen on {SOCKET}: {e}");
-            return;
-        }
-    };
-    // Only root: the provider gets every key and the clipboard, and Orbital, the one
-    // provider, runs as root. Programs as `user` talk to Orbital, not here.
-    use std::os::unix::fs::PermissionsExt;
-    if let Err(e) = std::fs::set_permissions(SOCKET, std::fs::Permissions::from_mode(0o600)) {
-        log::warn!("qubes-gui: {SOCKET}: cannot make it root-only: {e}");
-    }
+fn provider_listener(
+    listener: std::os::unix::net::UnixListener,
+    out: ProviderOut,
+    tx: std::sync::mpsc::Sender<Provider>,
+    waker: Waker,
+) {
     for conn in listener.incoming() {
         let Ok(mut stream) = conn else { continue };
         let Ok(writer) = stream.try_clone() else {
@@ -442,6 +433,8 @@ struct Agent<'a> {
     input: inputd::ProducerHandle,
     out: ProviderOut,
     rx: std::sync::mpsc::Receiver<Provider>,
+    /// The root-only provider Unix socket bound successfully before daemon readiness.
+    provider_available: bool,
     /// A provider is connected (its windows are shown, the screen window is not).
     active: bool,
     /// Provider windows dom0 knows about (vchan ids).
@@ -457,13 +450,7 @@ fn show_screen(v: &mut Vchan) -> io::Result<()> {
     send(v, MSG_SHMIMAGE, &u32s(&[0, 0, WIDTH as u32, HEIGHT as u32]))
 }
 
-/// Orbital in Qubes mode is installed and has its data (fonts, cursors from the packages):
-/// a window provider will connect soon after boot, so the whole screen isn't shown first.
-fn provider_expected() -> bool {
-    std::path::Path::new("/usr/bin/orbital-qubes").exists()
-        && std::path::Path::new("/usr/bin/orbital").exists()
-}
-/// How long to wait for that provider before showing the whole screen after all.
+/// How long to wait for `orbital-qubes` before showing the whole screen after all.
 const PROVIDER_WAIT: Duration = Duration::from_secs(20);
 
 impl Agent<'_> {
@@ -512,7 +499,7 @@ impl Agent<'_> {
                 }
                 Provider::Message(mut m) => {
                     let typ = u32::from_le_bytes(m[0..4].try_into().unwrap());
-                    // forward to dom0 only the window messages a provider sends
+                    // rx-12 sec2 L8: forward to dom0 only the window messages a provider sends
                     // (Orbital's list); anything else would reach qubes-guid unchecked.
                     if !matches!(
                         typ,
@@ -592,7 +579,7 @@ impl Agent<'_> {
                 "qubes-gui: windows from the provider ({} pages for the hidden screen)",
                 self.shared.refs.len()
             );
-        } else if provider_expected() {
+        } else if qubes_gui::should_wait_for_provider(self.provider_available) {
             waiting_since = Some(std::time::Instant::now());
             log::info!(
                 "qubes-gui: waiting up to {} s for Orbital in Qubes mode",
@@ -756,13 +743,17 @@ fn agent(
     damage: Arc<Mutex<Option<Damage>>>,
     wake: WakeReader,
     waker: Waker,
+    provider_socket: Option<std::os::unix::net::UnixListener>,
 ) {
     let input = inputd::ProducerHandle::new().expect("qubes-gui: no input producer");
     let out: ProviderOut = Arc::new(Mutex::new(None));
     let (tx, rx) = std::sync::mpsc::channel();
-    {
+    let provider_available = provider_socket.is_some();
+    if let Some(listener) = provider_socket {
         let out = out.clone();
-        std::thread::spawn(move || provider_listener(out, tx, waker));
+        std::thread::spawn(move || provider_listener(listener, out, tx, waker));
+    } else {
+        drop(tx);
     }
     let mut a = Agent {
         shared: &shared,
@@ -770,6 +761,7 @@ fn agent(
         input,
         out,
         rx,
+        provider_available,
         active: false,
         windows: Default::default(),
         shown: false,
@@ -819,10 +811,20 @@ fn daemon(daemon: daemon::Daemon) -> ! {
         Arc::new(SharedScreen::new().expect("qubes-gui: cannot share the screen with dom0"));
     let damage = Arc::new(Mutex::new(None));
     let (wake_r, waker) = xen_vchan::waker().expect("qubes-gui: waker");
+    // Only root: the provider gets every key and the clipboard, and Orbital, the one
+    // provider, runs as root. Bind before daemon.ready() so qubes-gui-session can connect
+    // immediately without racing the agent thread (rx-12 G1).
+    let provider_socket = match qubes_gui::bind_provider_listener(std::path::Path::new(SOCKET)) {
+        Ok(listener) => Some(listener),
+        Err(e) => {
+            log::error!("qubes-gui: cannot listen securely on {SOCKET}: {e}");
+            None
+        }
+    };
     {
         let (shared, damage) = (shared.clone(), damage.clone());
         let waker = waker.clone();
-        std::thread::spawn(move || agent(shared, damage, wake_r, waker));
+        std::thread::spawn(move || agent(shared, damage, wake_r, waker, provider_socket));
     }
 
     let mut scheme = GraphicsScheme::new(
@@ -831,8 +833,8 @@ fn daemon(daemon: daemon::Daemon) -> ! {
             damage,
             waker,
         },
-        "display.qubes".to_owned(),
-        true,
+        qubes_gui::DISPLAY_SCHEME.to_owned(),
+        qubes_gui::DISPLAY_IS_EARLY_FB,
     );
     user_data! {
         enum Source {

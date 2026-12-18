@@ -1,4 +1,4 @@
-//! qubes.StartApp for Redox (appmenu integration): start a program from its `.desktop` file, as the
+//! qubes.StartApp for Redox (stage 14d): start a program from its `.desktop` file, as the
 //! Qubes app menu asks (`qubes.StartApp+<file id without .desktop>`).
 //!
 //! Looks the id up as qubes.GetAppmenus names files (subdirectories joined with `-`), takes
@@ -87,7 +87,7 @@ fn words(exec: &str) -> Vec<String> {
 /// before Orbital is: a program started then finds no display and quits. So wait
 /// (up to 30 s) for Orbital's scheme when Orbital is installed.
 fn wait_for_desktop() {
-    if !Path::new("/usr/bin/orbital").exists() {
+    if !qubes_gui::desktop_installed() {
         return;
     }
     for _ in 0..300 {

@@ -1,13 +1,14 @@
-# Provenance and licensing: Redox OS guest fork for Qubes OS 4.3 (Drop 1)
+# Provenance and licensing: Redox OS guest fork for Qubes OS 4.3 (Drop 2)
 
 ## 1. Scope
 
-This document describes authorship, licensing, and source provenance for the Xen and Qubes OS guest additions in this Redox OS Drop 1 fork:
+This document describes authorship, licensing, and source provenance for the Xen and Qubes OS guest additions in this Redox OS Drop 2 (`0.9.0-2`) release:
 
 1. Userspace Xen frontends and Qubes agents (`xenbusd`, `xen-blkfrontd`, `xen-netfrontd`, `xen-consoled`, `xen-control`, `xen-balloon`, `xen-vchan`, `qrexec-agent`, `qfile`, `qubesdb-agent`, `qubes-gui`, `qubes-audio`, `qubes-usb`, `qubes-private`, `qubes-pkg` updates proxy support).
-2. Redox kernel additions for Xen HVM guests (grant tables, event channels, unmap notifications, IRQ/APIC helpers).
-3. Bootloader HVM BIOS updates and Orbital Qubes window/clipboard/keymap integration.
+2. Redox kernel additions for Xen `HVM` and `PVH` guests (grant tables, event channels, unmap notifications, IRQ/APIC helpers).
+3. Bootloader updates: `HVM` BIOS (`f586775`) and `PVH` `dom0` kernel shim (`29bc072`), plus Orbital Qubes window/clipboard/keymap integration and `orbterm-qubes` signal/PTY reliability fixes (`e31ecbc4`).
 4. USB / xHCI host, hub, mass-storage, HID, and Qubes USB import hardening (Group A).
+5. Drop 2 packaging recipes (`rpm/`) and Track 2 modular overlay installer (`install-overlay.sh`).
 
 ## 2. Authorship
 
@@ -23,14 +24,14 @@ This document describes authorship, licensing, and source provenance for the Xen
 
 ## 4. License
 
-1. Upstream Redox OS files retain their existing MIT notices and attributions.
-2. New guest agents, drivers, kernel additions, Orbital Qubes mode, and Drop 1 packaging recipes created for this project are licensed under the **MIT License**, matching Redox OS.
+1. Upstream Redox OS files and upstream Orbital packages retain their existing MIT / permissive attributions.
+2. New guest agents, drivers, kernel/bootloader additions, Orbital Qubes mode, and Drop 2 packaging recipes created for this project are licensed under the **MIT License**, matching Redox OS.
 
 ## 5. Verification status
 
-1. **Static & host unit testing:** Drop 1 RC1 Group A commits passed `277` host unit tests across `xhcid`, `usbhubd`, `usbscsid`, `usbhidd`, and `qubes-usb`, clean `x86_64-unknown-redox` cross-compiles, and multi-round independent AI static/concurrency review across USB, storage, HID, and USB/IP components.
+1. **Static & host unit testing:** Drop 2 includes `294` host unit tests across the modified Rust crates (`277` Group A USB/xHCI/USB-IP tests, `7` `qubes-gui` handoff/socket/fallback tests, and `10` `orbterm` `EINTR`/monotonic-timer/non-blocking PTY write tests), offline shell pipeline negative/positive tests, clean `x86_64-unknown-redox` cross-compiles, and independent cross-provider static/concurrency review.
 2. **Independent human security audit:** Not yet performed.
-3. **Live hardware verification:** Drop 1 intentionally ships after basic HVM/RPM smoke verification and does not wait for extended multi-run hardware soaks, reflecting Redox OS's early experimental maturity compared to the BSD guests.
+3. **Live hardware verification:** Drop 2 passed live Qubes OS 4.3 hardware verification across both `qubes-template-redox` and `qubes-template-redox-minimal` in both `HVM` (`1024 MiB` and `400 MiB`) and `PVH` (`redox-pvh-2`), verifying live Orbital + `orbterm-qubes` lifecycle, console-only handoff, `0600` provider socket permissions, `/home` cross-mode persistence, and Track 2 bundle extraction. Multi-run overnight hardware soak suites are deferred to follow-up work.
 
 ## 6. Upstream contribution policy
 
