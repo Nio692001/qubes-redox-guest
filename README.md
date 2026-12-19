@@ -52,6 +52,6 @@ Redox OS is a microkernel operating system written in Rust with a small native u
 
 ## Provenance and disclaimer
 
-Code added to this Redox fork is MIT-licensed and was written largely by AI coding assistants (Claude, Codex, and Gemini / Antigravity) under the owner's direction, architecture selection, and review. Because Redox OS does not accept LLM-generated contributions upstream, none of this fork is submitted upstream to Redox. See [docs/PROVENANCE-REDOX.md](docs/PROVENANCE-REDOX.md).
+Code added to this Redox fork is MIT-licensed and was written largely by AI coding assistants (mainly Claude, with Google Antigravity in the last days before Drop 2; OpenAI Codex reviewed but did not write the fork's code) under the owner's direction, architecture selection, and review. Because Redox OS does not accept LLM-generated contributions upstream, none of this fork is submitted upstream to Redox. See [docs/PROVENANCE-REDOX.md](docs/PROVENANCE-REDOX.md) for the tools, models and settings, how complete the development record is, and two worked examples taken from the session records.
 
 This is an independent community research project. It is not part of, or endorsed by, the Qubes OS or Redox OS projects.
