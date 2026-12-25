@@ -60,8 +60,8 @@ else
   IFS=','
   for comp in $COMPONENTS; do
     case "$comp" in
-      kernel) f="qubes-redox-kernel-80e18e9f.tar" ;;
-      agents) f="qubes-redox-agents-f8ce40b5.tar" ;;
+      kernel) f="qubes-redox-kernel-9592d2fa.tar" ;;
+      agents) f="qubes-redox-agents-c78c8da7.tar" ;;
       gui)    f="qubes-redox-gui-f8ce40b5.tar" ;;
       usb)    f="qubes-redox-usb-4e6caaca.tar" ;;
       pvh)    f="redox-pvh-loader-29bc072.tar" ;;

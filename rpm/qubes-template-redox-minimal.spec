@@ -6,7 +6,7 @@
 
 Name:           qubes-template-redox-minimal
 Version:        0.9.0
-Release:        2
+Release:        3
 Summary:        Redox OS minimal base template for Qubes OS 4.3 (Drop 2)
 License:        MIT
 URL:            https://github.com/Nio692001/qubes-redox-guest
@@ -42,5 +42,10 @@ install -m 644 %{SOURCE1} %{SOURCE2} %{SOURCE3} %{SOURCE4} %{buildroot}%{dest}/
 %{dest}/netvm-whitelisted-appmenus.list
 
 %changelog
+* Thu Dec 24 2026 Qubes Redox Guest Maintainers <qubes-redox-guest@users.noreply.invalid> - 0.9.0-3
+- Fix PVH boot stalling until console keypresses on CPUs without TSC-deadline: periodic local APIC tick calibrated against the Xen clock (kernel 26e51aa6)
+- Answer the Qubes updater natively (qubes-update-agent): update apps installed from a repository; system packages still come with a new template
+- Ship a 5 GiB root disk (about 4.8 GiB free) instead of 512 MiB
+
 * Thu Dec 17 2026 Qubes Redox Guest Maintainers <qubes-redox-guest@users.noreply.invalid> - 0.9.0-2
 - Initial Qubes OS 4.3 minimal Redox OS base template (dual HVM/PVH, HVM console handoff fix, zero Orbital overlay)

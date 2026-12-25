@@ -1,4 +1,6 @@
 #!/usr/bin/bash
+# A failed request fails the script (qubes.PostInstall reports it).
+set -e
 # What a Redox qube tells dom0 about itself (Linux: 10-qubes-core-agent-features.sh).
 # os: sent as uname -s; dom0 keeps only the names it knows. Updates are by image rebuild,
 # so no qubes-update-check service is offered.

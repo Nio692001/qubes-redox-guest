@@ -32,11 +32,368 @@ index b9b3093de..3fd7756ca 100644
          #[cfg(feature = "system76_ec_debug")]
          {
              if let Some(ref mut system76_ec) = *self.system76_ec {
+diff --git a/src/arch/x86_shared/device/lapic_calib.rs b/src/arch/x86_shared/device/lapic_calib.rs
+new file mode 100644
+index 000000000..9295c1d43
+--- /dev/null
++++ b/src/arch/x86_shared/device/lapic_calib.rs
+@@ -0,0 +1,199 @@
++//! Arithmetic for the local APIC periodic tick, kept free of kernel types so it can be
++//! tested on the host: `rustc --edition 2024 --test lapic_calib.rs && ./lapic_calib`.
++
++/// Counts the timer went down from `start` to `now`, or None if the reading tells
++/// nothing about its rate: it did not move, ran out (a one-shot timer stops at 0),
++/// or went up.
++pub fn counted_down(start: u32, now: u32) -> Option<u64> {
++    if now == 0 || now >= start {
++        return None;
++    }
++    Some(u64::from(start - now))
++}
++
++/// Initial count for a periodic local APIC timer that fires every `period_ns`, given that
++/// the timer counted down `counted` while a reference clock advanced `elapsed_ns`.
++/// Rounded to the nearest count. None if the measurement is unusable or the count does
++/// not fit the 32-bit initial-count register.
++pub fn periodic_initial_count(counted: u64, elapsed_ns: u128, period_ns: u128) -> Option<u32> {
++    if counted == 0 || elapsed_ns == 0 || period_ns == 0 {
++        return None;
++    }
++    let count = u128::from(counted)
++        .checked_mul(period_ns)?
++        .checked_add(elapsed_ns / 2)?
++        / elapsed_ns;
++    u32::try_from(count).ok().filter(|c| *c > 0)
++}
++
++/// Time between two counter reads, each bracketed by clock reads `(before, after)`, measured
++/// between the brackets' midpoints. None if the clock went backwards or either bracket is
++/// wider than `max_gap_ns`: the vCPU was descheduled around that read, so the counter and the
++/// clock no longer cover the same interval.
++pub fn elapsed_between(start: (u128, u128), end: (u128, u128), max_gap_ns: u128) -> Option<u128> {
++    let gap = |(before, after): (u128, u128)| after.checked_sub(before).filter(|g| *g <= max_gap_ns);
++    gap(start)?;
++    gap(end)?;
++    let mid = |(before, after): (u128, u128)| before + (after - before) / 2;
++    mid(end).checked_sub(mid(start)).filter(|e| *e > 0)
++}
++
++/// Initial count for `period_ns` assuming Xen's emulated local APIC rate: 100 MHz
++/// (Xen's vlapic counts one tick per 10 ns bus cycle; measured on Xen 4.19), divided by
++/// `divide`. Used only when measuring fails, so a PVH guest keeps a tick, possibly
++/// at a slightly wrong rate, instead of none.
++pub fn xen_nominal_count(period_ns: u128, divide: u128) -> Option<u32> {
++    if divide == 0 {
++        return None;
++    }
++    let count = (period_ns / 10 + divide / 2) / divide;
++    u32::try_from(count).ok().filter(|c| *c > 0)
++}
++
++/// How far a measured count may be from Xen's nominal one before it is distrusted: 16x
++/// either way covers the 100 MHz bus of Xen 4.19 and a 1 GHz rate.
++pub const NOMINAL_FACTOR: u64 = 16;
++
++/// The count to arm: the measured one if it is within `NOMINAL_FACTOR` of the nominal one
++/// (or there is no nominal one), else the nominal one. A clock that is wrong throughout the
++/// measurement would otherwise give a tick far too fast or far too slow.
++/// Returns (count, measured was used), or None if there is neither.
++pub fn choose_count(measured: Option<u32>, nominal: Option<u32>) -> Option<(u32, bool)> {
++    // A count of 0 would disarm the timer instead of ticking.
++    let (measured, nominal) = (measured.filter(|c| *c > 0), nominal.filter(|c| *c > 0));
++    match (measured, nominal) {
++        (Some(m), Some(n)) => {
++            let (m64, n64) = (u64::from(m), u64::from(n));
++            if m64 * NOMINAL_FACTOR >= n64 && m64 <= n64 * NOMINAL_FACTOR {
++                Some((m, true))
++            } else {
++                Some((n, false))
++            }
++        }
++        (Some(m), None) => Some((m, true)),
++        (None, Some(n)) => Some((n, false)),
++        (None, None) => None,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    // The production period, pit::RATE.
++    const RATE: u128 = 4_062_246;
++
++    #[test]
++    fn measured_count_is_used_only_near_the_nominal_rate() {
++        let nominal = xen_nominal_count(RATE, 16);
++        // The bench measurement, and the 1 GHz rate older Xen may use: accepted.
++        assert_eq!(choose_count(Some(25_397), nominal), Some((25_397, true)));
++        assert_eq!(choose_count(Some(253_890), nominal), Some((253_890, true)));
++        // The band edges: nominal / 16 and nominal * 16.
++        assert_eq!(choose_count(Some(1_587), nominal), Some((1_587, true)));
++        assert_eq!(choose_count(Some(406_224), nominal), Some((406_224, true)));
++        // A broken clock: a count of 1, 25 or 1.7e9 falls back to the nominal count.
++        for bad in [1, 25, 1_586, 406_225, 1_740_000_000] {
++            assert_eq!(choose_count(Some(bad), nominal), Some((25_389, false)), "{bad}");
++        }
++        // No measurement: nominal; no nominal either: nothing.
++        assert_eq!(choose_count(None, nominal), Some((25_389, false)));
++        assert_eq!(choose_count(None, None), None);
++        assert_eq!(choose_count(Some(7), None), Some((7, true)));
++        // A count of 0 would disarm the timer: never chosen.
++        assert_eq!(choose_count(Some(0), None), None);
++        assert_eq!(choose_count(Some(0), Some(0)), None);
++        assert_eq!(choose_count(Some(0), nominal), Some((25_389, false)));
++    }
++
++    #[test]
++    fn nominal_xen_count_matches_the_bench() {
++        // Bench measured 25389..25397 counts per tick at divide-by-16.
++        assert_eq!(xen_nominal_count(RATE, 16), Some(25_389));
++        assert_eq!(xen_nominal_count(RATE, 0), None);
++        assert_eq!(xen_nominal_count(1, 16), None);
++    }
++
++    // Measured on an Intel test machine: the emulated local
++    // APIC counts at 100 MHz, so divide-by-16 gave 62519 counts in 10000042 ns.
++    #[test]
++    fn xen_bench_measurement() {
++        assert_eq!(
++            periodic_initial_count(62_519, 10_000_042, RATE),
++            Some(25_397)
++        );
++    }
++
++    // A faster counter: 1 GHz, divide-by-16 = 62.5 MHz.
++    #[test]
++    fn xen_rate_pit_period() {
++        // 10 ms measured: 625_000 counts. RATE period -> 253_890 counts.
++        assert_eq!(
++            periodic_initial_count(625_000, 10_000_000, RATE),
++            Some(253_890)
++        );
++    }
++
++    #[test]
++    fn rounds_to_nearest() {
++        assert_eq!(periodic_initial_count(3, 2, 1), Some(2)); // 1.5 -> 2
++        assert_eq!(periodic_initial_count(1, 3, 1), None); // 0.33 -> 0: unusable
++    }
++
++    #[test]
++    fn rejects_unusable_measurements() {
++        assert_eq!(periodic_initial_count(0, 10_000_000, RATE), None);
++        assert_eq!(periodic_initial_count(625_000, 0, RATE), None);
++        assert_eq!(periodic_initial_count(625_000, 10_000_000, 0), None);
++    }
++
++    #[test]
++    fn rejects_count_beyond_32_bits() {
++        // 4 GHz counter, 2 s period: 8e9 counts does not fit the initial-count register.
++        assert_eq!(
++            periodic_initial_count(40_000_000, 10_000_000, 2_000_000_000),
++            None
++        );
++    }
++
++
++    #[test]
++    fn production_period() {
++        assert_eq!(periodic_initial_count(62_519, 10_000_042, RATE), Some(25_397));
++    }
++
++    #[test]
++    fn checked_arithmetic_never_panics() {
++        assert_eq!(periodic_initial_count(u64::MAX, 1, u128::MAX), None);
++        assert_eq!(periodic_initial_count(1, u128::MAX, 1), None);
++        // Largest count a 32-bit initial-count register holds.
++        assert_eq!(periodic_initial_count(u64::from(u32::MAX), 1_000, 1_000), Some(u32::MAX));
++    }
++
++    // Each counter read is bracketed by two clock reads, (before, after).
++    #[test]
++    fn elapsed_uses_bracket_midpoints() {
++        assert_eq!(elapsed_between((1_000, 1_200), (10_001_000, 10_001_200), 1_000), Some(10_000_000));
++    }
++
++    #[test]
++    fn rejects_a_delayed_start_or_end() {
++        // vCPU descheduled for 10 ms between the clock read and the counter read.
++        assert_eq!(elapsed_between((0, 10_000_000), (20_000_000, 20_000_100), 100_000), None);
++        assert_eq!(elapsed_between((0, 100), (10_000_000, 20_000_000), 100_000), None);
++    }
++
++    #[test]
++    fn rejects_clock_going_backwards() {
++        assert_eq!(elapsed_between((500, 400), (10_000_000, 10_000_100), 100_000), None);
++        assert_eq!(elapsed_between((10_000_000, 10_000_100), (0, 100), 100_000), None);
++    }
++
++    #[test]
++    fn counted_down_needs_a_running_unexpired_timer() {
++        assert_eq!(counted_down(u32::MAX, u32::MAX - 625_000), Some(625_000));
++        assert_eq!(counted_down(u32::MAX, u32::MAX), None); // never started
++        assert_eq!(counted_down(u32::MAX, 0), None); // ran out: rate unknown
++        assert_eq!(counted_down(100, 200), None); // count went up: not a timer
++    }
++}
+diff --git a/src/arch/x86_shared/device/local_apic.rs b/src/arch/x86_shared/device/local_apic.rs
+index d0de78118..68759412e 100644
+--- a/src/arch/x86_shared/device/local_apic.rs
++++ b/src/arch/x86_shared/device/local_apic.rs
+@@ -38,12 +38,16 @@ pub struct TscDeadlinePercpu {
+     /// TSC value the timer is currently armed for. The MSR itself is cleared when the timer
+     /// fires (SDM Vol. 3A, 13.5.4.1), so the previous deadline has to be kept here.
+     next: Cell<u64>,
++    /// Set when the timer runs in periodic mode instead (no TSC-deadline, see
++    /// `start_periodic`). It reloads itself, so nothing is re-armed.
++    periodic: Cell<bool>,
+ }
+ impl TscDeadlinePercpu {
+     pub const fn default() -> Self {
+         Self {
+             period: Cell::new(0),
+             next: Cell::new(0),
++            periodic: Cell::new(false),
+         }
+     }
+ }
+@@ -52,9 +56,10 @@ fn tsc_deadline_percpu() -> &'static TscDeadlinePercpu {
+     &PercpuBlock::current().misc_arch_info.tsc_deadline
+ }
+ 
+-/// Whether this CPU's local APIC timer is armed as its tick.
+-pub fn has_tsc_deadline_tick() -> bool {
+-    tsc_deadline_percpu().period.get() != 0
++/// Whether this CPU's local APIC timer is armed as its tick, in either mode.
++pub fn has_lapic_tick() -> bool {
++    let state = tsc_deadline_percpu();
++    state.period.get() != 0 || state.periodic.get()
+ }
+ 
+ /// Matches the `lapic_timer` IDT entry (see `idt.rs`). Any vector in 16..=255 is
+@@ -351,6 +356,109 @@ pub unsafe fn start_tsc_deadline(period_ticks: u64) -> bool {
+     }
+ }
+ 
++/// Arm this CPU's local APIC timer in periodic mode, every `period_ns`.
++///
++/// For CPUs without TSC-deadline mode. The timer's rate is not architectural (it is the
++/// bus or core crystal clock; 100 MHz under Xen 4.19), so it is first measured for
++/// `CALIBRATE_NS` against `now`, a monotonic clock in nanoseconds (the pvclock), with the
++/// timer one-shot and masked. Each counter read is bracketed by two clock reads, and a
++/// sample whose bracket is wide (the vCPU was descheduled around the read) or whose clock
++/// read failed is retried, up to `ATTEMPTS` times. If none is usable, the tick runs at
++/// Xen's nominal rate (this is only called for Xen guests). Returns false, leaving the
++/// timer stopped, only if even that count is out of range.
++pub unsafe fn start_periodic(period_ns: u128, now: fn() -> Option<u128>) -> bool {
++    use super::lapic_calib::{
++        NOMINAL_FACTOR, choose_count, counted_down, elapsed_between, periodic_initial_count,
++        xen_nominal_count,
++    };
++    const CALIBRATE_NS: u128 = 10_000_000;
++    const MAX_GAP_NS: u128 = 50_000;
++    const ATTEMPTS: u32 = 5;
++    // Bounds the wait if `now` stops advancing; about a second of reads.
++    const MAX_READS: u32 = 50_000_000;
++    // SDM Vol. 3A, Figure 13-10: divide configuration 0011b = divide by 16.
++    const DIVIDE_BY_16: u32 = 0b0011;
++    const MASKED: u32 = 1 << 16;
++
++    // A counter read between two clock reads.
++    let read = || -> Option<((u128, u128), u32)> {
++        let before = now()?;
++        let count = unsafe { the_local_apic().cur_count() };
++        let after = now()?;
++        Some(((before, after), count))
++    };
++    // One measurement: counts per `CALIBRATE_NS`, as (initial count, counted, elapsed).
++    let sample = || -> Option<(u32, u64, u128)> {
++        unsafe { the_local_apic().set_init_count(u32::MAX) };
++        let (start_t, start) = read()?;
++        let mut reads = 0;
++        while now()?.saturating_sub(start_t.1) < CALIBRATE_NS {
++            reads += 1;
++            if reads > MAX_READS {
++                return None;
++            }
++            core::hint::spin_loop();
++        }
++        let (end_t, end) = read()?;
++        let counted = counted_down(start, end)?;
++        let elapsed = elapsed_between(start_t, end_t, MAX_GAP_NS)?;
++        periodic_initial_count(counted, elapsed, period_ns).map(|c| (c, counted, elapsed))
++    };
++
++    unsafe {
++        // Short-lived borrows only: the LocalApic object is shared by all CPUs (each one
++        // reaches its own registers through it), so none is held across the measurement.
++        the_local_apic().set_div_conf(DIVIDE_BY_16);
++        the_local_apic().set_lvt_timer(LAPIC_TIMER_VECTOR | MASKED);
++        let mut measured = None;
++        for _ in 0..ATTEMPTS {
++            measured = sample();
++            if measured.is_some() {
++                break;
++            }
++        }
++        the_local_apic().set_init_count(0);
++
++        let nominal = xen_nominal_count(period_ns, 16);
++        let Some((count, used_measurement)) =
++            choose_count(measured.map(|(count, _, _)| count), nominal)
++        else {
++            warn!("local APIC timer: rate measurement failed {ATTEMPTS} times, no periodic tick");
++            return false;
++        };
++        match measured {
++            Some((m, counted, elapsed)) if used_measurement => {
++                info!(
++                    "local APIC timer: periodic, {m} counts per tick ({counted} counts in {elapsed} ns, divide by 16)"
++                );
++            }
++            // Only Xen guests get here (see device::start_apic_timer), and a PVH guest has no
++            // other timer: a tick at Xen's nominal rate beats none (the original stall), and
++            // beats a measurement off by more than NOMINAL_FACTOR (a broken clock).
++            Some((m, _, _)) => {
++                warn!(
++                    "local APIC timer: measured {m} counts per tick, more than {NOMINAL_FACTOR}x from Xen's nominal 100 MHz; using {count}"
++                );
++            }
++            None => {
++                warn!(
++                    "local APIC timer: rate measurement failed {ATTEMPTS} times; periodic at Xen's nominal 100 MHz, {count} counts per tick"
++                );
++            }
++        }
++        tsc_deadline_percpu().periodic.set(true);
++        the_local_apic()
++            .set_lvt_timer(LAPIC_TIMER_VECTOR | ((LvtTimerMode::Periodic as u32) << 17));
++        the_local_apic().set_init_count(count);
++        true
++    }
++}
++
++/// Whether this CPU's local APIC tick runs in periodic mode (see `start_periodic`).
++pub fn has_periodic_tick() -> bool {
++    tsc_deadline_percpu().periodic.get()
++}
++
+ /// Schedule the next TSC-deadline interrupt one period after the previous deadline.
+ ///
+ /// The mode is one-shot: the timer disarms itself when it fires, so each write to
 diff --git a/src/arch/x86_shared/device/mod.rs b/src/arch/x86_shared/device/mod.rs
-index eeb368e6e..80542db7f 100644
+index eeb368e6e..4d93fa30b 100644
 --- a/src/arch/x86_shared/device/mod.rs
 +++ b/src/arch/x86_shared/device/mod.rs
-@@ -15,6 +15,8 @@ pub mod pit;
+@@ -9,12 +9,15 @@ use core::{
+ pub mod cpu;
+ pub mod hpet;
+ pub mod ioapic;
++pub mod lapic_calib;
+ pub mod local_apic;
+ pub mod pic;
+ pub mod pit;
  pub mod serial;
  #[cfg(feature = "system76_ec_debug")]
  pub mod system76_ec;
@@ -45,7 +402,19 @@ index eeb368e6e..80542db7f 100644
  
  #[cfg(feature = "x86_kvm_pv")]
  pub mod tsc;
-@@ -35,6 +37,9 @@ pub unsafe fn init() {
+@@ -23,6 +26,11 @@ pub mod tsc;
+ /// `init_ap_timer` instead of being driven by `IpiKind::Pit`.
+ static LAPIC_TICK: AtomicBool = AtomicBool::new(false);
+ 
++/// Set when the local APIC tick runs without a paravirtual clock (Xen with an unusable
++/// pvclock): kernel time then comes from `time::OFFSET`, which that tick advances on the
++/// BSP, as the PIT tick does.
++pub static LAPIC_ADVANCES_OFFSET: AtomicBool = AtomicBool::new(false);
++
+ /// Set if an AP could not arm its own local APIC timer, so the BSP still has to send
+ /// `IpiKind::Pit` for it.
+ pub static AP_NEEDS_PIT_IPI: AtomicBool = AtomicBool::new(false);
+@@ -35,6 +43,9 @@ pub unsafe fn init() {
          // Run here for the side effect of printing if KVM was used to avoid interleaved logs.
          #[cfg(feature = "x86_kvm_pv")]
          tsc::get_kvm_support();
@@ -55,11 +424,70 @@ index eeb368e6e..80542db7f 100644
      }
  }
  pub unsafe fn init_after_acpi() {
+@@ -80,7 +91,10 @@ pub unsafe fn init_noncore() {
+             debug!("HPET used as system timer");
+         } else if start_apic_timer() {
+             LAPIC_TICK.store(true, Ordering::Relaxed);
+-            debug!("Local APIC TSC-deadline timer used as system timer");
++            // Whichever local APIC mode ticks, a PIT left running by firmware must not
++            // drive the scheduler as well.
++            crate::arch::x86_shared::interrupt::irq::mask_legacy_timer();
++            debug!("Local APIC timer used as system timer");
+         } else {
+             pit::init();
+             debug!("PIT used as system timer");
+@@ -97,8 +111,23 @@ fn start_apic_timer() -> bool {
+         // (e.g. migration to a host with a different TSC frequency) changes the
+         // tick rate. Investigate the the pvclock stable bit, as well as recomputing
+         // inside the version check on re-arm, or caching only with invariant TSC.
+-        if let Some(ticks) = tsc::tsc_ticks_for_ns(pit::RATE) {
+-            return unsafe { local_apic::start_tsc_deadline(ticks) };
++        if let Some(ticks) = tsc::tsc_ticks_for_ns(pit::RATE)
++            && unsafe { local_apic::start_tsc_deadline(ticks) }
++        {
++            return true;
++        }
++        // No TSC-deadline mode (AMD CPUs, for one), or no usable pvclock scale. A Xen PVH
++        // guest has no PIT or HPET to fall back on, so without a local APIC tick it only
++        // wakes up for other interrupts (tester report: PVH boot stalls until console
++        // keypresses). Xen emulates the local APIC timer on every CPU: run it periodically,
++        // its rate measured against the pvclock, or at Xen's nominal rate without one (then
++        // the tick also advances kernel time). Limited to Xen: elsewhere the PIT still works.
++        #[cfg(feature = "x86_xen_hvm")]
++        if xen::get().is_some() {
++            if tsc::monotonic_absolute().is_none() {
++                LAPIC_ADVANCES_OFFSET.store(true, Ordering::Relaxed);
++            }
++            return unsafe { local_apic::start_periodic(pit::RATE, tsc::monotonic_absolute) };
+         }
+     }
+     false
+@@ -114,7 +143,7 @@ pub unsafe fn init_ap_timer() {
+     }
+     if !start_apic_timer() {
+         warn!(
+-            "CPU {}: no local APIC TSC-deadline timer, ticking from BSP IPIs",
++            "CPU {}: no local APIC timer (TSC-deadline or periodic), ticking from BSP IPIs",
+             PercpuBlock::current().cpu_id
+         );
+         AP_NEEDS_PIT_IPI.store(true, Ordering::Relaxed);
 diff --git a/src/arch/x86_shared/device/tsc.rs b/src/arch/x86_shared/device/tsc.rs
-index f721803f7..43007a7e8 100644
+index f721803f7..827d72dbc 100644
 --- a/src/arch/x86_shared/device/tsc.rs
 +++ b/src/arch/x86_shared/device/tsc.rs
-@@ -197,8 +197,30 @@ pub unsafe fn init() -> bool {
+@@ -81,6 +81,11 @@ pub fn monotonic_absolute() -> Option<u128> {
+             if new_version != cur_version || new_version & 1 == 1 {
+                 continue;
+             }
++            // A zero multiplier makes time stand still: treat the clock as unusable, as
++            // tsc_ticks_for_ns does, so callers fall back consistently.
++            if tsc_to_system_mul == 0 {
++                return None;
++            }
+             let delta = (u128::from(elapsed) * u128::from(tsc_to_system_mul)) >> 32;
+             let time = u128::from(system_time) + delta;
+             let prev = inf.prev.replace(time);
+@@ -197,8 +202,30 @@ pub unsafe fn init() -> bool {
                  break tsc_hz / 1_000_000_000;
              };*/
              true
@@ -186,7 +614,7 @@ index 000000000..8f52da861
 +const GNTTABOP_QUERY_SIZE: usize = 6;
 +const GNTMAP_HOST_MAP: u32 = 1 << 1;
 +const GNTMAP_READONLY: u32 = 1 << 2;
-+/// Guest-physical window where other domains' grants are mapped : above
++/// Guest-physical window where other domains' grants are mapped: above
 +/// any RAM or MMIO this guest has, 1024 frames from 64 GiB.
 +const GNTMAP_BASE: u64 = 0x10_0000_0000;
 +const GNTMAP_SLOTS: usize = 1024;
@@ -203,7 +631,7 @@ index 000000000..8f52da861
 +const GNTTAB_FIRST_FREE: u32 = 8;
 +/// grant_entry_v1 is 8 bytes: 512 per 4 KiB frame.
 +const GNTTAB_ENTRIES_PER_FRAME: u32 = 512;
-+/// Grant-table frames mapped at boot (UTF-8 inputa), if Xen allows that many: 16 frames,
++/// Grant-table frames mapped at boot, if Xen allows that many: 16 frames,
 +/// 8192 entries, enough for a 1920x1200 screen shared with dom0 (about 2250 pages) and
 +/// the vchans. They sit at consecutive guest frames, so entries are found by index.
 +const GNTTAB_FRAMES: u32 = 16;
@@ -507,7 +935,7 @@ index 000000000..8f52da861
 +    /// Unmap-notify for a frame we granted: clear one byte of it, as Linux's
 +    /// gntalloc UNMAP_NOTIFY_CLEAR_BYTE does when the owning process goes away, so the
 +    /// other end sees the page's user gone even when it was killed. Only for a frame
-+    /// still granted (and so pinned: hardening K1), so it can't have been reused.
++    /// still granted, so it can't have been reused.
 +    pub fn grant_clear_byte(&self, phys: u64, off: usize) {
 +        if off >= 4096 || phys % 4096 != 0 {
 +            return;
@@ -998,7 +1426,7 @@ index 000000000..8f52da861
 +        }
 +
 +        // map the grant window once, write-back like userspace's physmap of it, so
-+        // close() can clear an unmap-notify byte in a mapped peer page. Pages with no grant
++        // close can clear an unmap-notify byte in a mapped peer page. Pages with no grant
 +        // mapped behind them are never touched.
 +        unsafe {
 +            let mut mapper = KernelMapper::lock_rw();
@@ -1254,6 +1682,66 @@ index d5f45e13c..846b6ef86 100644
      #[cfg(target_arch = "x86")]
      {
          let current_idt = &mut idt.entries;
+diff --git a/src/arch/x86_shared/interrupt/ipi.rs b/src/arch/x86_shared/interrupt/ipi.rs
+index df2613ded..b4868ff02 100644
+--- a/src/arch/x86_shared/interrupt/ipi.rs
++++ b/src/arch/x86_shared/interrupt/ipi.rs
+@@ -29,7 +29,7 @@ interrupt!(pit, || {
+ 
+     // With local APIC ticks this IPI is only sent for APs that could not arm their own
+     // timer, but it is broadcast, so a CPU that already ticks itself ignores it.
+-    if local_apic::has_tsc_deadline_tick() {
++    if local_apic::has_lapic_tick() {
+         return;
+     }
+ 
+diff --git a/src/arch/x86_shared/interrupt/irq.rs b/src/arch/x86_shared/interrupt/irq.rs
+index 2d5a928e9..e8e6f7486 100644
+--- a/src/arch/x86_shared/interrupt/irq.rs
++++ b/src/arch/x86_shared/interrupt/irq.rs
+@@ -139,6 +139,17 @@ unsafe fn pic_mask(irq: u8) {
+     }
+ }
+ 
++/// Mask legacy IRQ 0 (the PIT) when the local APIC timer is the tick: firmware may leave
++/// the PIT running (an HVM guest's BIOS does), and both would then drive the scheduler.
++pub unsafe fn mask_legacy_timer() {
++    unsafe {
++        match irq_method() {
++            IrqMethod::Pic => pic_mask(0),
++            IrqMethod::Apic => ioapic_mask(0),
++        }
++    }
++}
++
+ unsafe fn ioapic_mask(irq: u8) {
+     unsafe {
+         ioapic::mask(irq);
+@@ -321,16 +332,21 @@ interrupt!(lapic_timer, || {
+     unsafe { lapic_eoi() };
+ 
+     // TSC-deadline mode is one-shot: the timer disarms itself on firing (SDM Vol. 3A, 13.5.4.1).
+-    // Re-arm before anything below, since `tick` may switch away from here.
++    // Re-arm before anything below, since `tick` may switch away from here. (Does nothing
++    // in periodic mode, which reloads itself.)
+     unsafe { local_apic::rearm_tsc_deadline() };
+ 
+-    // Same work as `pit_stack`, minus `time::OFFSET += pit::RATE`: the timer is only armed
+-    // when the KVM pvclock supplies `monotonic_absolute`, so OFFSET is never consulted.
++    // Same work as `pit_stack`. `time::OFFSET += pit::RATE` only without a pvclock (Xen with
++    // an unusable one, `LAPIC_ADVANCES_OFFSET`); otherwise the pvclock supplies
++    // `monotonic_absolute` and OFFSET is never consulted.
+     // Every CPU runs its own copy of this timer (`device::init_ap_timer`), so the BSP only
+     // sends `IpiKind::Pit` for APs that could not arm one. Timeouts are global and are
+     // drained on the BSP alone.
+     let mut token = unsafe { CleanLockToken::new() };
+     if PercpuBlock::current().cpu_id == LogicalCpuId::BSP {
++        if crate::arch::x86_shared::device::LAPIC_ADVANCES_OFFSET.load(Ordering::Relaxed) {
++            *time::OFFSET.write(token.token()) += pit::RATE;
++        }
+         if AP_NEEDS_PIT_IPI.load(Ordering::Relaxed) {
+             ipi(IpiKind::Pit, IpiTarget::Other);
+         }
 diff --git a/src/arch/x86_shared/stop.rs b/src/arch/x86_shared/stop.rs
 index 498345bbc..30cfb0922 100644
 --- a/src/arch/x86_shared/stop.rs
@@ -1279,6 +1767,22 @@ index 498345bbc..30cfb0922 100644
          userspace_acpi_shutdown(token);
  
          // Magic shutdown code for bochs and qemu (older versions).
+diff --git a/src/arch/x86_shared/time.rs b/src/arch/x86_shared/time.rs
+index 79c3f13c7..8cb68ec27 100644
+--- a/src/arch/x86_shared/time.rs
++++ b/src/arch/x86_shared/time.rs
+@@ -13,6 +13,11 @@ pub fn monotonic_absolute(token: &mut CleanLockToken) -> u128 {
+     offset + hpet_or_pit()
+ }
+ fn hpet_or_pit() -> u128 {
++    // Ticking from the local APIC without a pvclock (a Xen PVH guest): there is no PIT to
++    // read, and OFFSET alone, advanced by that tick, is the time.
++    if super::device::LAPIC_ADVANCES_OFFSET.load(core::sync::atomic::Ordering::Relaxed) {
++        return 0;
++    }
+     if cfg!(feature = "acpi")
+         && let Some(ref hpet) = *crate::acpi::ACPI_TABLE.hpet.read()
+     {
 diff --git a/src/context/context.rs b/src/context/context.rs
 index e18933755..89bb3b454 100644
 --- a/src/context/context.rs
@@ -1727,7 +2231,7 @@ index d31671a10..4e1a8c2dd 100644
          let (is_write_not_read, key) = from_raw_id(id);
  
 +        // A scheme-root handle has no pipe behind it: drop its entry (before
-+        // this, close() returned EBADF for it and the entry stayed in PIPES for good).
++        // this, close returned EBADF for it and the entry stayed in PIPES for good).
 +        {
 +            let mut pipes = PIPES.write(token.token());
 +            if !is_write_not_read && matches!(pipes.get(&key), Some(Handle::SchemeRoot)) {
@@ -1974,33 +2478,33 @@ index 000000000..9d19b390d
 --- /dev/null
 +++ b/src/scheme/xen.rs
 @@ -0,0 +1,451 @@
-+//! `/scheme/kernel.xen`: what userspace Xen drivers need from ring 0 .
++//! `/scheme/kernel.xen`: what userspace Xen drivers need from ring 0.
 +//!
-+//! - `version`                 text, e.g. "4.20\n"
-+//! - `param/<name>`            text, a decimal number; read-only allow-list:
-+//!                             xenstore-pfn, xenstore-evtchn, console-pfn, console-evtchn
-+//! - `evtchn/<port>`           bind an existing event channel. Opening unmasks it.
-+//!   wallclock               Xen's wall clock at domain start, ns since the epoch (rtcd)
-+//!                             read: 8 bytes, the number of times it has fired (never blocks;
-+//!                                   the event scheme wakes the reader, like `irq`)
-+//!                             write: any 8 bytes, notify the other end (EVTCHNOP_send)
-+//! - `evtchn/alloc/<domid>`   a new event channel for domain <domid> to bind to, bound
-+//!                             like `evtchn/<port>`; fpath gives `kernel.xen:evtchn/<port>`
-+//! - `gnttab/<domid>/<phys>/<ro|rw>`  grant domain <domid> access to the 4 KiB guest
-+//!                             frame at physical address <phys> (hex, 0x...). Read: the
-+//!                             grant reference as text. The frame is pinned while granted
-+//!                             (allocator RAM in use only). Closing ends the grant; if the
-+//!                             other end still has it mapped, it is kept, with its frame
-+//!                             pinned, and retried on later calls.
-+//!                             write: `notify <offset> <port>` (text): when the handle is
-+//!                             closed (also when its process dies), clear the byte at
-+//!                             <offset> of the page and send an event on <port>, as Linux's
-+//!                             gntalloc UNMAP_NOTIFY. Port 0: no event.
++//! - `version` text, e.g. "4.20\n"
++//! - `param/<name>` text, a decimal number; read-only allow-list:
++//! xenstore-pfn, xenstore-evtchn, console-pfn, console-evtchn
++//! - `evtchn/<port>` bind an existing event channel. Opening unmasks it.
++//! wallclock Xen's wall clock at domain start, ns since the epoch (rtcd)
++//! read: 8 bytes, the number of times it has fired (never blocks;
++//! the event scheme wakes the reader, like `irq`)
++//! write: any 8 bytes, notify the other end (EVTCHNOP_send)
++//! - `evtchn/alloc/<domid>` a new event channel for domain <domid> to bind to, bound
++//! like `evtchn/<port>`; fpath gives `kernel.xen:evtchn/<port>`
++//! - `gnttab/<domid>/<phys>/<ro|rw>` grant domain <domid> access to the 4 KiB guest
++//! frame at physical address <phys> (hex, 0x...). Read: the
++//! grant reference as text. The frame is pinned while granted
++//! (allocator RAM in use only). Closing ends the grant; if the
++//! other end still has it mapped, it is kept, with its frame
++//! pinned, and retried on later calls.
++//! write: `notify <offset> <port>` (text): when the handle is
++//! closed (also when its process dies), clear the byte at
++//! <offset> of the page and send an event on <port>, as Linux's
++//! gntalloc UNMAP_NOTIFY. Port 0: no event.
 +//! - `gntmap/<domid>/<gref>/<ro|rw>`: a page `domid` granted us, mapped in the grant window;
-+//!                             write: `notify <offset> <port>` as above (gntdev UNMAP_NOTIFY).
++//! write: `notify <offset> <port>` as above (gntdev UNMAP_NOTIFY).
 +//!
 +//! Root only. While a handle is bound to a port, the kernel's own handling of
-+//! that port (the stage 1 console echo) stands back.
++//! that port stands back.
 +
 +use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 +
@@ -2468,8 +2972,8 @@ index 2cbdd3325..d6ca4376d 100644
 +            // Fire expired time-scheme timeouts here as well as from the PIT/LAPIC timer
 +            // interrupts, which a Xen PVH guest doesn't get. With interrupts off, as the
 +            // timer interrupt does: an event-channel upcall arriving while this holds the
-+            // registry or event locks would deadlock on them; calling it
-+            // from switch() could run it inside an interrupt.
++            // registry or event locks would spin on them; calling it
++            // from switch could run it inside an interrupt.
 +            crate::context::timeout::trigger(token);
              match context::switch(token) {
                  SwitchResult::Switched => {

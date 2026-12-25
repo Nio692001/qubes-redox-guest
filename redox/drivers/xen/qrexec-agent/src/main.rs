@@ -1,36 +1,39 @@
-//! qrexec-agent: a minimal Qubes qrexec agent for a Redox qube .
+//! qrexec-agent: a minimal Qubes qrexec agent for a Redox qube.
 //!
 //! Protocol as in Qubes's qubes-core-qrexec (libqrexec/qrexec.h, agent/):
 //! - Control channel: the agent serves a vchan on port 512 at data/vchan/0/512
-//!   in its own xenstore tree; dom0's qrexec-daemon for this qube connects as
-//!   client. Each side sends MSG_HELLO {version u32}, the agent first.
+//! in its own xenstore tree; dom0's qrexec-daemon for this qube connects as
+//! client. Each side sends MSG_HELLO {version u32}, the agent first.
 //! - Messages are a header {type u32, len u32} (little endian) and `len` bytes.
 //! - dom0 sends MSG_EXEC_CMDLINE / MSG_JUST_EXEC with {connect_domain u32,
-//!   connect_port u32, cmdline NUL-terminated}. The agent connects as client to
-//!   the data vchan dom0's side serves at
-//!   /local/domain/<connect_domain>/data/vchan/<own domid>/<connect_port>,
-//!   exchanges MSG_HELLO again, runs the command and relays MSG_DATA_STDIN (in),
-//!   MSG_DATA_STDOUT / MSG_DATA_STDERR (out; length 0 = end of stream) and
-//!   finally MSG_DATA_EXIT_CODE {u32}. When the data channel is done it sends
-//!   MSG_CONNECTION_TERMINATED {connect_domain, connect_port} on the control
-//!   channel so dom0 can reuse the port.
+//! connect_port u32, cmdline NUL-terminated}. The agent connects as client to
+//! the data vchan dom0's side serves at
+//! /local/domain/<connect_domain>/data/vchan/<own domid>/<connect_port>,
+//! exchanges MSG_HELLO again, runs the command and relays MSG_DATA_STDIN (in),
+//! MSG_DATA_STDOUT / MSG_DATA_STDERR (out; length 0 = end of stream) and
+//! finally MSG_DATA_EXIT_CODE {u32}. When the data channel is done it sends
+//! MSG_CONNECTION_TERMINATED {connect_domain, connect_port} on the control
+//! channel so dom0 can reuse the port.
 //! - cmdline is "user:command"; "nogui:" may follow the colon. "QUBESRPC
-//!   <service>[+<arg>] <source domain>" runs an RPC service file from
-//!   /usr/local/etc/qubes-rpc or /etc/qubes-rpc (first "<service>+<arg>", then
-//!   "<service>"), with QREXEC_REMOTE_DOMAIN, QREXEC_SERVICE_FULL_NAME and
-//!   QREXEC_SERVICE_ARGUMENT set and the argument as argv[1]. Anything else runs
-//!   as `sh -c <command>`, as the named user (uid, gid and home from
-//!   /etc/passwd; root only when the user is root).
-//! - Calls from this qube : `qrexec-client-vm` connects to the unix
-//!   socket /var/run/qubes/qrexec-agent and sends MSG_TRIGGER_SERVICE4 {source
-//!   [64], target [64], request id [32], service NUL-terminated}, as Linux's
-//!   does. The agent names the request "SOCKET<n>" and passes it to dom0 as
-//!   MSG_TRIGGER_SERVICE3 {target [64], request id [32], service} (protocol 3).
-//!   dom0's policy decides; then MSG_SERVICE_CONNECT {domain, port, "SOCKET<n>"}
-//!   comes back and the agent writes {domain u32, port u32} to that client,
-//!   which serves the data vchan itself; when the client closes the socket the
-//!   agent sends MSG_CONNECTION_TERMINATED. MSG_SERVICE_REFUSED {request id
-//!   [32]}: the agent closes the client's socket (it reports "Request refused").
+//! <service>[+<arg>] <source domain>" runs an RPC service file from
+//! /usr/local/etc/qubes-rpc or /etc/qubes-rpc (first "<service>+<arg>", then
+//! "<service>"), with QREXEC_REMOTE_DOMAIN, QREXEC_SERVICE_FULL_NAME and
+//! QREXEC_SERVICE_ARGUMENT set and the argument as argv[1]. Anything else runs
+//! as `sh -c <command>`, as the named user (uid, gid and home from
+//! /etc/passwd; root only when the user is root). qubes.PostInstall always runs as
+//! root (service_user.rs).
+//! - Calls from this qube: `qrexec-client-vm` connects to the unix
+//! socket /var/run/qubes/qrexec-agent and sends MSG_TRIGGER_SERVICE4 {source
+//! [64], target [64], request id [32], service NUL-terminated}, as Linux's
+//! does. The agent names the request "SOCKET<n>" and passes it to dom0 as
+//! MSG_TRIGGER_SERVICE3 {target [64], request id [32], service} (protocol 3).
+//! dom0's policy decides; then MSG_SERVICE_CONNECT {domain, port, "SOCKET<n>"}
+//! comes back and the agent writes {domain u32, port u32} to that client,
+//! which serves the data vchan itself; when the client closes the socket the
+//! agent sends MSG_CONNECTION_TERMINATED. MSG_SERVICE_REFUSED {request id
+//! [32]}: the agent closes the client's socket (it reports "Request refused").
+mod service_user;
+
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -100,7 +103,7 @@ fn take_msg(buf: &mut Vec<u8>, max: usize) -> Result<Option<(u32, Vec<u8>)>, Str
     Ok(Some((untrusted_type, data)))
 }
 
-/// Read exactly `buf.len()` bytes, nudging the peer once a second while
+/// Read exactly `buf.len` bytes, nudging the peer once a second while
 /// nothing arrives (an event can merge with an earlier one). `None` = forever.
 fn recv_exact(v: &mut Vchan, buf: &mut [u8], timeout: Option<Duration>) -> Result<(), String> {
     let start = Instant::now();
@@ -128,12 +131,12 @@ fn recv_exact(v: &mut Vchan, buf: &mut [u8], timeout: Option<Duration>) -> Resul
     Ok(())
 }
 
-/// hardening test : creating a thread and forking a service child never overlap.
+/// creating a thread and forking a service child never overlap.
 /// The stall seen on 18g/18h froze the main loop inside a thread spawn while another
 /// thread was forking a service (agent log and ps at the stall, 2026-12-03).
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
-/// hardening diag : who holds SPAWN_LOCK and since when; the relay watchdog logs a
+/// who holds SPAWN_LOCK and since when; the relay watchdog logs a
 /// holder kept for more than 10 s.
 static SPAWN_HOLDER: Mutex<Option<(&'static str, Instant)>> = Mutex::new(None);
 
@@ -243,7 +246,7 @@ fn parse(untrusted_cmdline: &str) -> Result<Job, (u32, String)> {
         }
     }
     Ok(Job {
-        user: user.into(),
+        user: service_user::service_user(name, user).into(),
         program,
         args,
         env,
@@ -260,7 +263,7 @@ fn account(name: &str) -> Option<(u32, u32, String)> {
         } else {
             l.split(':').collect()
         };
-        // Redox: name;uid;gid;gecos;home;shell  -  Linux: name:x:uid:gid:gecos:home:shell
+        // Redox: name;uid;gid;gecos;home;shell - Linux: name:x:uid:gid:gecos:home:shell
         let (u, g, h) = if l.contains(';') {
             (1, 2, 4)
         } else {
@@ -704,7 +707,7 @@ fn listen(tx: mpsc::Sender<(String, String, UnixStream)>, wk: Waker) {
 /// exchange MSG_HELLO, tell the client {domain, port}, then pass the qrexec
 /// messages through unchanged both ways until either side is done.
 
-/// hardening diag : where each open relay is. A watchdog thread logs every relay
+/// where each open relay is. A watchdog thread logs every relay
 /// open for more than 30 s, with the call it is in, every 15 s.
 static RELAYS: Mutex<Option<HashMap<String, (Instant, &'static str)>>> = Mutex::new(None);
 
@@ -744,7 +747,7 @@ fn relay_watchdog() {
 fn relay(domain: u32, port: u32, s: UnixStream, ident: &str) -> Result<(), String> {
     relay_watchdog();
     ph(ident, "start");
-    // hardening diag : every relay logs how it ended and how long it took,
+    // every relay logs how it ended and how long it took,
     // and a relay still running after 30 s logs its state every 30 s.
     let t0 = Instant::now();
     let r = relay_inner(domain, port, s, ident, t0);
@@ -864,7 +867,7 @@ fn main() {
     );
     common::init();
     match &fork_server {
-        Ok(()) => log::info!("qrexec-agent: fork server started; services are forked by it"),
+        Ok(()) => log::info!("qrexec-agent: fork server started; services are forked by it (rx-53)"),
         Err(e) => log::error!("qrexec-agent: no fork server ({e}); services can't be started"),
     }
     let own: u32 = match xs_read("domid").ok().and_then(|d| d.parse().ok()) {

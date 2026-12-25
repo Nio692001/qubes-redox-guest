@@ -1,7 +1,13 @@
 #!/usr/bin/bash
 # dom0 calls this in a template after install or update, as on Linux: every script in
 # /etc/qubes/post-install.d requests features, then one call tells dom0 to read them.
+# The agent runs it as root (service_user.rs). A failing script or commit makes the
+# service fail, so dom0 logs "qubes.PostInstall service failed" instead of a silent
+# template without features; the commit still runs, so what did succeed reaches dom0.
+failed=0
 for f in /etc/qubes/post-install.d/*.sh; do
-    [ -r "$f" ] && /usr/bin/bash "$f"
+    [ -r "$f" ] || continue
+    /usr/bin/bash "$f" || { echo "qubes.PostInstall: $f failed" >&2; failed=1; }
 done
-exec /usr/bin/qvm-features-request --commit
+/usr/bin/qvm-features-request --commit || failed=1
+exit $failed

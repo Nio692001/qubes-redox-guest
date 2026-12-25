@@ -1,6 +1,6 @@
-# Tester guide: Redox OS guest templates for Qubes OS 4.3 (Drop 2, `0.9.0-2`)
+# Tester guide: Redox OS guest templates for Qubes OS 4.3 (Drop 3, `0.9.0-3`)
 
-Time needed: about 15–20 minutes. Approximate signed download sizes: ~`67 MiB` (`70.1 MB` decimal) for `qubes-template-redox` (desktop), ~`57 MiB` (`59.8 MB`) for `qubes-template-redox-minimal` (base), ~`86 KiB` (`88 KB`) for `qubes-kernel-redox-pvh` (optional `PVH`), and ~`22 MiB` (`23.3 MB`) for Track 2 `redox-qubes-packages-0.9.0-2.tar.gz`.
+Time needed: about 15–20 minutes. Downloads: `qubes-template-redox-0.9.0-3.noarch.rpm` (desktop), `qubes-template-redox-minimal-0.9.0-3.noarch.rpm` (base), ~`86 KiB` (`88 KB`) for `qubes-kernel-redox-pvh` (optional `PVH`, unchanged from Drop 2), and ~`27.7 MiB` (`29.1 MB`) for Track 2 `redox-qubes-packages-0.9.0-3.tar.gz`. The release's signed `SHA256SUMS` lists the exact sizes and checksums.
 
 Before installing, read [INSTALL-REDOX.md](INSTALL-REDOX.md) and confirm the OpenPGP release key fingerprint against the [Qubes forum announcement](https://forum.qubes-os.org/t/freebsd-openbsd-opnsense-and-redox-os-as-qubes-4-3-guests-near-parity-with-a-linux-qube-looking-for-testers/44607).
 
@@ -25,6 +25,10 @@ Create an AppVM from the template, set its memory and timeout explicitly (Qubes 
 
 You can also launch the terminal from the Qubes application menu (`redox-orbterm.desktop`). Both templates boot in Hardware-assisted Virtual Machine (`HVM`, default `virt_mode=hvm`, `kernel=''`) with zero `dom0` changes, and also support optional Paravirtualized Hardware (`PVH`, zero QEMU stubdomain) on the exact same root disk once `qubes-kernel-redox-pvh` (or `redox-pvh-2`) is installed.
 
+If you upgrade a template installed from Drop 1 or Drop 2 in place, it very likely lacks its Qubes features. Installing Drop 3 fixes it. After an in-place upgrade, run this once in `dom0`:
+
+    qvm-run -u root --service <template> qubes.PostInstall
+
 ## 2. Checks to run (compare with a Linux AppVM)
 
 Run through as many checks below as you have time for, and report both passes and failures (along with Qubes version and hardware details if reporting an issue):
@@ -32,7 +36,7 @@ Run through as many checks below as you have time for, and report both passes an
 1. **Lifecycle (`qvm-start`, `qvm-shutdown`):** Start `redox-test`, run `qvm-run -p redox-test 'uname -a'`, then run `qvm-shutdown --wait redox-test` and confirm clean halt. Also test low memory (`400` MiB) if helpful.
 2. **Orbital GUI & keyboard (`redox` desktop):** Open `orbterm-qubes`. Verify window borders, typing, window move/resize, keyboard layout handling (six keymaps supported), and clean close (`kill` / window close with zero `os error 19` or `EINTR` panic in logs).
 3. **Minimal base console handoff (`redox-minimal`):** Create an AppVM on `redox-minimal`, confirm it shows a clean VGA/console window immediately without waiting `20` seconds for Orbital, and check `qubes-pkg` presence (`/usr/bin/qubes-pkg`).
-4. **Optional `PVH` mode switch & rollback:** Install `qubes-kernel-redox-pvh-29bc072-1.noarch.rpm` in `dom0` (see [INSTALL-REDOX.md](INSTALL-REDOX.md#5-optional-switching-to-pvh-mode-redox-pvh-2-zero-stubdomain)), switch `redox-test` to `virt_mode=pvh` and `kernel=redox-pvh-2`, verify faster stubdomain-free boot plus Orbital GUI and `/home` file persistence across the `HVM` -> `PVH` -> `HVM` transition.
+4. **Optional `PVH` mode switch & rollback:** Install `qubes-kernel-redox-pvh-29bc072-1.noarch.rpm` in `dom0` (see [INSTALL-REDOX.md](INSTALL-REDOX.md#5-optional-switching-to-pvh-mode-redox-pvh-2-zero-stubdomain)), switch `redox-test` to `virt_mode=pvh` and `kernel=redox-pvh-2`, verify faster stubdomain-free boot plus Orbital GUI and `/home` file persistence across the `HVM` -> `PVH` -> `HVM` transition. Drop 3 fixes a `PVH` boot stall on CPUs without the TSC-deadline timer (most likely AMD CPUs); please report your CPU model and whether `PVH` now boots without pressing keys on the console.
 5. **Qubes Clipboard:** Copy text inside `orbterm-qubes`, press `Ctrl+Shift+C`, paste (`Ctrl+Shift+V`) into a Linux qube, and reverse the direction back into `redox-test`.
 6. **qrexec & `qvm-copy`:** Test `qvm-run -p -u user redox-test 'echo ok'` and `qvm-run -p -u root redox-test 'echo ok'`. Use `qvm-copy` from `redox-test` to a Linux qube (check `~/QubesIncoming/redox-test/`) and from a Linux qube into `redox-test`.
 7. **Template vs. private home persistence:** In `redox-test`, write a file under your home directory (`~/`), shut down, and restart; confirm the file survives (`xbd1`). Confirm changes under `/etc` revert to the template copy on AppVM restart.
@@ -42,14 +46,15 @@ Run through as many checks below as you have time for, and report both passes an
 11. **Memory balancing:** Keep `maxmem 2048` above `memory 1024` and observe `xen-balloon` / `meminfo-writer` reporting in Qubes Manager.
 12. **Audio playback:** Play a test audio file/tone from `redox-test` and verify `qubes-audio` delivers sound through `sys-audio`/`dom0`.
 13. **Updates proxy (`qubes-pkg`):** Verify `qubes-pkg` reaches the Qubes updates proxy (`127.0.0.1:8082`) when upgrading or adding non-system applications on `redox` or `redox-minimal`. Note: core Xen/Qubes drivers, kernel, bootloader, and protected OS crates remain guarded in `/etc/pkg/packages.toml` and ship via template upgrades (`qvm-template upgrade`).
-14. **Experimental USB attach (`qvm-usb`):** Attach a disposable test USB Human Interface Device (`HID`) or block stick via `qvm-usb attach redox-test ...` and verify basic functionality and clean detach. Remember Redox lacks a FAT driver for mounted USB sticks; test with raw block inspection or supported filesystems.
-15. **Track 2 modular bundle (advanced builders):** Verify `redox-qubes-packages-0.9.0-2.tar.gz.asc`, run `./install-overlay.sh --dry-run`, and follow [REDOX-GUIDE.md](REDOX-GUIDE.md).
+14. **Qubes updater (`qubes-vm-update`):** Run the Qubes updater on a Redox template. It should start the template, report "nothing to update" when you installed no apps, and shut the template down cleanly. If you installed an app with `qubes-pkg install`, run the updater again and report the result; this case is untested. The updater updates only apps installed from a package repository, never the kernel, base, `orbital` or `orbterm`.
+15. **Experimental USB attach (`qvm-usb`):** Attach a disposable test USB Human Interface Device (`HID`) or block stick via `qvm-usb attach redox-test ...` and verify basic functionality and clean detach. Remember Redox lacks a FAT driver for mounted USB sticks; test with raw block inspection or supported filesystems.
+16. **Track 2 modular bundle (advanced builders):** Verify `redox-qubes-packages-0.9.0-3.tar.gz.asc`, run `./install-overlay.sh --dry-run`, and follow [REDOX-GUIDE.md](REDOX-GUIDE.md).
 
-## 3. Known limitations and rough edges (Drop 2)
+## 3. Known limitations and rough edges (Drop 3)
 
 Please keep these documented limitations in mind before filing bugs:
 
-1. **Early preview without extended soak suites:** Drop 2 passed full live functional verification across both templates and both `HVM` and `PVH` modes, but intentionally ships early without multi-run overnight hardware soak suites.
+1. **Early preview without extended soak suites:** Drop 3 passed a full rehearsal on the final RPMs across both templates and both `HVM` and `PVH` modes, but ships without multi-run overnight hardware soak suites.
 2. **Small native app catalog:** `redox` ships Orbital + `orbterm-qubes` + core utilities (`orbutils`: `launcher`, `viewer`, `background`, `orblogin`). There is no modern web browser or office suite on Redox OS.
 3. **Thin shell & POSIX utilities:** Default shell is `ion` (`/usr/bin/bash` is also included). `sed`, `awk`, `python3`, and `perl` are not installed, and Redox's `grep` does not implement `-a`, `-E`, or `-e`.
 4. **No FAT filesystem driver in the image:** USB mass-storage devices (`qvm-usb` / `qvm-block`) work at the raw block level, not mounted FAT32 flash drives.
@@ -57,6 +62,9 @@ Please keep these documented limitations in mind before filing bugs:
 6. **Slower bulk networking:** `xen-netfrontd` functional parity works (including runtime `netvm` switching), but sustained bulk throughput lags a Linux qube.
 7. **Intermittent `ls /scheme` hang:** An occasional hang in `ls /scheme` (~1 in 150 calls) has been observed in testing and remains open.
 8. **Experimental USB stack:** USB/xHCI, USB HID, USB mass storage, and Qubes USB import include Group A hardening; real-hardware testing with community devices and clear `vid:pid` reports are welcome.
+9. **`PVH` fix untested on AMD:** The test bench is Intel. The test forced TSC-deadline off to run the same code path.
+10. **Updater limits:** Updating an installed app through the Qubes updater is untested. System parts and this fork's `orbital` and `orbterm` update only with a new template.
+11. **Older templates lack Qubes features:** Templates installed from Drop 1 or Drop 2 very likely lack their Qubes features. This is inferred, not tested on an older install. See section 1 for the fix.
 
 ## 4. Reporting feedback
 

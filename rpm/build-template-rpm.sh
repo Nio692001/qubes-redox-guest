@@ -31,7 +31,9 @@ mkdir -p "$W"/{SOURCES,SPECS,BUILD,RPMS,SRPMS,BUILDROOT}
 
 case "$RAW_OR_GZ" in
     *.gz)
-        gzip -dc "$RAW_OR_GZ" > "$W/root.img"
+        # Keep the image sparse: the Drop 3 root is 5 GiB, mostly unused, and tar --sparse
+        # only skips real holes.
+        gzip -dc "$RAW_OR_GZ" | cp --sparse=always /dev/stdin "$W/root.img"
         ;;
     *)
         ln "$RAW_OR_GZ" "$W/root.img" 2>/dev/null || cp --sparse=always "$RAW_OR_GZ" "$W/root.img"
