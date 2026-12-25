@@ -8,7 +8,8 @@ Subcommands:
   scan --message FILE     scan a commit message
   trailers FILE           add AI-Model/AI-Harness/AI-Session trailers (commit-msg hook)
   export THREAD_ID        write the full private session export and print its sha256
-  record EXPORT.json      print a draft public session record (markdown)
+  record EXPORT.json      print a draft public session record (markdown); --covers-until T
+                          states the last commit time it describes, which pending then uses
   pending --repo R --records DIR   list directing sessions with commits no record covers yet
                                   ("recorded" names sessions that need a supplement)
 
@@ -315,6 +316,24 @@ def _ids_in(text):
     return ids
 
 
+STATED_END = re.compile(r"^Covers commits up to: `?([0-9][0-9T:.+\-Z]*)`?\s*$", re.M)
+
+
+def _stated_end(text):
+    """The window end a record states on its "Covers commits up to:" line, or None.
+
+    The time must carry a zone (Z or an offset); one without is ignored, so the record falls back
+    to its commit or file time."""
+    m = STATED_END.search(text)
+    if not m:
+        return None
+    try:
+        when = datetime.fromisoformat(m.group(1))
+    except ValueError:
+        return None
+    return when if when.tzinfo else None
+
+
 def covered_sessions(records_dir):
     ids = set()
     for f in Path(records_dir).glob("*.md"):
@@ -327,11 +346,13 @@ def _git(repo, *args):
 
 
 def coverage(records_dir):
-    """Map session short id -> the time its newest record was written.
+    """Map session short id -> the latest time any of its records covers.
 
-    In a git repository a record counts from the commit that added or changed it, on any branch,
-    so a record on an unmerged branch counts too. A record not committed yet, or a records folder
-    outside git, counts from the file's modification time. Commits a session makes after that
+    A record that states its window end ("Covers commits up to: <ISO time with zone>") covers its
+    sessions' commits up to that time, however late it was committed or edited. A record without
+    one falls back to when it was written: in a git repository the commit that added or changed
+    it, on any branch, so a record on an unmerged branch counts too; a record not committed yet, or
+    a records folder outside git, its file's modification time. Commits a session makes after that
     time are pending again: they need a supplement."""
     d = Path(records_dir).absolute()
     near = next((p for p in (d, *d.parents) if p.is_dir()), None)
@@ -365,13 +386,13 @@ def coverage(records_dir):
                     text = _git(top, "show", f"{sha}:{name}")
                 except subprocess.CalledProcessError:
                     continue  # deleted in this commit
-                mark(_ids_in(text), datetime.fromisoformat(when))
+                mark(_ids_in(text), _stated_end(text) or datetime.fromisoformat(when))
         dirty = _git(top, "status", "--porcelain", "--untracked-files=all", "--", rel)
         changed = {top / line[3:] for line in dirty.splitlines()}
         loose = {f for f in loose if f.resolve() in {c.resolve() for c in changed}}
     for f in loose:
-        when = datetime.fromtimestamp(f.stat().st_mtime, timezone.utc)
-        mark(_ids_in(f.read_text(errors="replace")), when)
+        text = f.read_text(errors="replace")
+        mark(_ids_in(text), _stated_end(text) or datetime.fromtimestamp(f.stat().st_mtime, timezone.utc))
     return end
 
 
@@ -418,11 +439,13 @@ def _clip(s, n=600):
     return s if len(s) <= n else s[:n].rstrip() + " [...]"
 
 
-def draft_record(doc, sha, title="Session", deny=()):
-    return redact(_draft(doc, sha, title), deny)
+def draft_record(doc, sha, title="Session", deny=(), covers_until=None):
+    if covers_until is not None and _stated_end(f"Covers commits up to: {covers_until}") is None:
+        raise ValueError(f"--covers-until needs an ISO time with a zone: {covers_until!r}")
+    return redact(_draft(doc, sha, title, covers_until), deny)
 
 
-def _draft(doc, sha, title):
+def _draft(doc, sha, title, covers_until=None):
     models, lines = {}, []
     for t in doc["threads"]:
         for r in t["runs"]:
@@ -434,7 +457,10 @@ def _draft(doc, sha, title):
     for (prov, model, opts), where in sorted(models.items(), key=lambda kv: str(kv[0])):
         lines.append(f"| {prov} | {model} | {opts or '-'} | {', '.join(sorted(where))} |")
     lines += ["", f"Full private export: sha256 `{sha}` (format {doc['format']}, root session "
-              f"`{short_id(doc['root_thread'])}`). Available on request.", "",
+              f"`{short_id(doc['root_thread'])}`). Available on request.", ""]
+    if covers_until:
+        lines += [f"Covers commits up to: `{covers_until}`", ""]
+    lines += [
               "Sessions covered: " + ", ".join(f"`{short_id(t['thread_id'])}`" for t in doc["threads"]), "",
               "## Prompts and outputs", ""]
     for t in doc["threads"]:
@@ -522,8 +548,16 @@ def cmd_export(a):
     sha = hashlib.sha256(data).hexdigest()
     store = Path(os.environ.get("AI_PROVENANCE_STORE", str(Path.home() / "provenance-private"))) / a.project
     store.mkdir(parents=True, exist_ok=True, mode=0o700)
-    out = store / f"{doc['exported_at'][:10]}-{short_id(a.thread)}.json"
-    out.write_bytes(data)
+    # The hash is in the name and an existing file is never replaced: a published record names its
+    # export by hash, so a later export of the same session must not overwrite it.
+    out = store / f"{doc['exported_at'][:10]}-{short_id(a.thread)}-{sha[:8]}.json"
+    try:
+        with open(out, "xb") as f:
+            f.write(data)
+    except FileExistsError:
+        if hashlib.sha256(out.read_bytes()).hexdigest() != sha:
+            print(f"export refused: {out} exists with other content; not replaced", file=sys.stderr)
+            return 1
     out.chmod(0o600)
     print(f"{sha}  {out}")
     return 0
@@ -531,7 +565,13 @@ def cmd_export(a):
 
 def cmd_record(a):
     data = Path(a.export).read_bytes()
-    print(draft_record(json.loads(data), hashlib.sha256(data).hexdigest(), title=a.title, deny=deny_rules()))
+    try:
+        md = draft_record(json.loads(data), hashlib.sha256(data).hexdigest(), title=a.title,
+                          deny=deny_rules(), covers_until=a.covers_until)
+    except ValueError as e:
+        print(f"provenance: {e}", file=sys.stderr)
+        return 2
+    print(md)
     return 0
 
 
@@ -549,6 +589,7 @@ def main(argv=None):
     pd.add_argument("--repo", action="append", required=True); pd.add_argument("--records", required=True)
     pd.add_argument("--since", default="2026-12-18"); pd.set_defaults(fn=cmd_pending)
     r = sub.add_parser("record"); r.add_argument("export"); r.add_argument("--title", default="Session")
+    r.add_argument("--covers-until", help="time of the last commit the record describes (ISO, with zone)")
     r.set_defaults(fn=cmd_record)
     a = ap.parse_args(argv)
     return a.fn(a)

@@ -22,6 +22,8 @@ Perform an independent re..., Confirm rx-61 review-3 fixes, Confirm rx-61 review
 
 Full private export: sha256 `1604940d20c97c2430a316786f95ea2d2b6ee41d416e85265943da52da9f33c4` (format ai-provenance-export/1, root session `908297f1`). Available on request.
 
+Correction (2026-12-25, added after publication): this export was later overwritten by mistake and can no longer be produced. The export for the whole session, this part included, is sha256 `d3e7f945cc5ff978ed8676d24d3e771c9878d04893b53bc77165005c39246681`; see [part 2](2026-12-25-908297f1-drop3-signing-publication.md) and [AI-ERRORS.md](../AI-ERRORS.md), item 10.
+
 Sessions covered: `908297f1`, `eb95cc36`, `a55d0d9d`, `388db13d`, `8fbf6e3a`, `a4cafa9b`, `a4cafa9b`, `a4cafa9b`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `336e4220`, `df9c62fd`, `df9c62fd`, `df9c62fd`, `df9c62fd`, `df9c62fd`, `df9c62fd`, `df9c62fd`, `df9c62fd`, `df9c62fd`, `df9c62fd`, `df9c62fd`, `df9c62fd`, `df9c62fd`, `df9c62fd`, `df9c62fd`, `cf4dfec4`, `cf4dfec4`, `cf4dfec4`, `cf4dfec4`, `8b81b2c9`, `6cb3ccf7`, `e999d4c8`, `6ee35081`, `a2dd2edd`, `48d04d09`, `80051143`, `5667e202`, `5c3c366a`, `b36206db`, `36f5017c`, `4bcc3c04`, `26034cbb`, `e96c9474`, `95ddec2d`, `thread:s`
 
 ## Prompts and outputs

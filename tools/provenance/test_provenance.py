@@ -269,6 +269,62 @@ class Pending(unittest.TestCase):
         rows = pv.pending(self.db, [str(repo)], str(rec), "2000-01-01")
         self.assertEqual([len(r["commits"]) for r in rows], [1])
 
+    def test_a_stated_window_end_beats_the_commit_time(self):
+        # A commit made after the last one a record describes, but before the record itself was
+        # committed, is not covered by that record.
+        repo, git, commit = self._repo()
+        commit("src.c", "1\n", "T2", "2026-12-18T01:00:00+00:00")
+        commit("src.c", "2\n", "T2", "2026-12-18T01:30:00+00:00")
+        commit("docs/provenance/sessions/r.md",
+               "Covers commits up to: `2026-12-18T01:00:00+00:00`\n\nSessions covered: `T2`\n",
+               "T1", "2026-12-18T02:00:00+00:00")
+        rows = pv.pending(self.db, [str(repo)], str(repo / "docs/provenance/sessions"), "2000-01-01")
+        self.assertEqual([len(r["commits"]) for r in rows], [1])
+        self.assertTrue(rows[0]["first"].startswith("2026-12-18T01:30"))
+
+    def test_editing_a_record_with_a_stated_end_covers_nothing_new(self):
+        repo, git, commit = self._repo()
+        rec = "Covers commits up to: 2026-12-18T01:00:00Z\n\nSessions covered: `T2`\n"
+        commit("src.c", "1\n", "T2", "2026-12-18T01:00:00+00:00")
+        commit("docs/provenance/sessions/r.md", rec, "T1", "2026-12-18T02:00:00+00:00")
+        commit("src.c", "2\n", "T2", "2026-12-18T03:00:00+00:00")
+        commit("docs/provenance/sessions/r.md", rec + "typo fixed\n", "T1", "2026-12-18T04:00:00+00:00")
+        rows = pv.pending(self.db, [str(repo)], str(repo / "docs/provenance/sessions"), "2000-01-01")
+        self.assertEqual([len(r["commits"]) for r in rows], [1])
+
+    def test_a_window_end_without_a_time_zone_is_ignored(self):
+        self.assertIsNone(pv._stated_end("Covers commits up to: 2026-12-18T01:00:00\n"))
+        self.assertIsNone(pv._stated_end("Covers commits up to: soon\n"))
+        self.assertEqual(pv._stated_end("Covers commits up to: `2026-12-18T01:00:00-08:00`\n"),
+                         pv.datetime.fromisoformat("2026-12-18T09:00:00+00:00"))
+
+    def test_record_can_state_its_window_end(self):
+        md = pv.draft_record(pv.export_thread(self.db, "T1"), "h",
+                             covers_until="2026-12-18T01:00:00-08:00")
+        self.assertIn("Covers commits up to: `2026-12-18T01:00:00-08:00`", md)
+        self.assertNotIn("Covers commits up to", pv.draft_record(pv.export_thread(self.db, "T1"), "h"))
+        with self.assertRaises(ValueError):
+            pv.draft_record(pv.export_thread(self.db, "T1"), "h", covers_until="2026-12-18")
+
+    def test_a_second_export_never_replaces_the_first(self):
+        # A published record names an export by its hash, so a later export of the same session
+        # on the same day must not overwrite it (2026-12-25: one did).
+        store = os.path.join(self.tmp.name, "store")
+        env = dict(os.environ, T3CODE_STATE_DB=self.db, AI_PROVENANCE_STORE=store)
+        run = lambda: subprocess.run([sys.executable, "-I", str(TOOL / "provenance.py"), "export", "T1",
+                                      "--project", "p"], env=env, capture_output=True, text=True, check=True)
+        sha1, path1 = run().stdout.split()
+        db = sqlite3.connect(self.db)
+        db.execute("insert into orchestration_v2_projection_turn_items values ('I9','T1','R1',9,'assistant_message','2026-12-18T01:09:00Z',?)",
+                   (json.dumps({"text": "More."}),))
+        db.commit(); db.close()
+        sha2, path2 = run().stdout.split()
+        self.assertNotEqual(path1, path2)
+        self.assertIn(sha1[:8], Path(path1).name)
+        import hashlib
+        self.assertEqual(hashlib.sha256(Path(path1).read_bytes()).hexdigest(), sha1)
+        self.assertEqual(hashlib.sha256(Path(path2).read_bytes()).hexdigest(), sha2)
+
     def test_export_can_keep_only_runs_in_a_time_window(self):
         doc = pv.export_thread(self.db, "T1", since="2026-12-18T02:00:00Z")
         self.assertEqual(doc["threads"][0]["runs"], [])

@@ -125,3 +125,14 @@ Codex gpt-6.3-astra, Claude Opus 5.5 and Gemini Neon.
    9c. Fixed: the docs commit's changes are in the Drop 3 tree; `publish.sh` accepts only `main`
        at `d15219c`; the offline rehearsal now starts from a bundle of the real public repository
        and checks that `main` still at Drop 2 is refused.
+10. **A new session export overwrote the export a published record names.** (Claude Opus 5.5)
+   10a. The Drop 3 session record (part 1) names its private export by sha256 `1604940d…` and
+        says it is available on request. Exporting the same session again for part 2 replaced
+        that file, because `provenance.py export` named files by date and session only. Claude
+        ran the export without checking whether that name was already in use.
+   10b. Caught by: Claude, right after the export, when listing the private store.
+   10c. Not recoverable: the `1604940d…` file cannot be produced. The new export (`d3e7f945…`)
+        contains the whole session, part 1 included.
+   10d. Fixed: export now puts the hash in the file name and never replaces an existing file,
+        with a test that failed before the fix. Part 1 carries a correction line that points to
+        part 2.
